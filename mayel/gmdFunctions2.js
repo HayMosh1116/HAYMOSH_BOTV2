@@ -7,6 +7,7 @@ const { getSetting, addWarning, resetWarnings } = require("./gmdSudoUtil");
 const logger = require("prince-baileys/lib/Utils/logger").default.child({});
 const { isJidGroup, downloadMediaMessage, getContentType } = require("prince-baileys");
 const mediaCache = require("./mediaCache");
+const autoReplyStore = require("./autoReplyStore");
 const { isProtectedDeveloperAsync } = require("./developerProtection");
 
 const {
@@ -339,15 +340,22 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                 if (messageId && autoReplyHandledMessages.has(messageId)) continue;
                 if (messageId) autoReplyHandledMessages.set(messageId, now);
 
+                const stored = await autoReplyStore.getUser(jid);
                 const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
-                if (now - (autoReplyLastReply.get(jid) || 0) < hours * 3600000 || autoReplyInFlight.has(jid)) continue;
+                const storedLastReply = stored?.lastRepliedAt ? new Date(stored.lastRepliedAt).getTime() : 0;
+                const lastReplyAt = Math.max(autoReplyLastReply.get(jid) || 0, storedLastReply || 0);
+                if (now - lastReplyAt < hours * 3600000 || autoReplyInFlight.has(jid)) continue;
 
-                const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+                const custom = String(stored?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
                 const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
                 autoReplyInFlight.add(jid);
                 try {
                     await Prince.sendMessage(jid, { text }, { quoted: m });
-                    autoReplyLastReply.set(jid, Date.now());
+                    const sentAt = Date.now();
+                    autoReplyLastReply.set(jid, sentAt);
+                    autoReplyStore.markReplied(jid, sentAt).catch((error) => {
+                        console.warn(`[AUTO-REPLY] Cooldown persistence failed: ${error.message}`);
+                    });
                 } finally {
                     autoReplyInFlight.delete(jid);
                 }

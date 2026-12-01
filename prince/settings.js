@@ -1,5 +1,6 @@
 const { gmd, getSetting, setSetting, getGroupSetting, setGroupSetting, resetAllGroupSettings, getAllGroupSettings, clearAllSudo, getAllUsersNotes, deleteNoteById, updateNoteById, deleteAllNotes, getSudoNumbers, resetSetting, resetAllSettings } = require("../mayel");
 const { isSecretSettingKey } = require("../mayel/secretSettings");
+const autoReplyStore = require("../mayel/autoReplyStore");
 
 function parseBooleanInput(input) {
   if (!input) return null;
@@ -17,6 +18,24 @@ function isSettingEnabled(val) {
   if (!val) return false;
   const v = String(val).toLowerCase().trim();
   return v === "true" || v === "on" || v === "1" || v === "yes" || v === "warn" || v === "kick" || v === "delete";
+}
+
+function normalizeAutoReplyUser(value) {
+  const raw = String(value || "").trim();
+  const digits = raw.split("@")[0].split(":")[0].replace(/\D/g, "");
+  return digits.length >= 5 ? `${digits}@s.whatsapp.net` : null;
+}
+
+function autoReplyUserInput(q, mentionedJid, quotedUser) {
+  const input = String(q || "").trim();
+  const targetValue = mentionedJid?.[0] || quotedUser;
+  if (targetValue) {
+    const target = normalizeAutoReplyUser(targetValue);
+    const text = input.replace(/^@?[0-9][0-9\s+()-]*/, "").trim();
+    return { target, text: text || input };
+  }
+  const match = input.match(/^(@?[0-9][0-9\s+()-]*)(?:\s+([\s\S]*))?$/);
+  return { target: normalizeAutoReplyUser(match?.[1]), text: String(match?.[2] || "").trim() };
 }
 
 
@@ -254,6 +273,42 @@ gmd(
     setSetting("AUTO_REPLY_MESSAGE", text);
     await react("✅");
     await reply("✅ Auto reply message saved.");
+  },
+);
+
+gmd(
+  {
+    pattern: "setautoreplyuser",
+    aliases: ["autoreplyuser", "setautoreplyusermsg", "autoreplyusermsg"],
+    react: "👤",
+    category: "owner",
+    description: "Set a per-user auto-reply message",
+  },
+  async (from, Prince, conText) => {
+    const { q, reply, react, isSuperUser, mentionedJid, quotedUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    const { target, text } = autoReplyUserInput(q, mentionedJid, quotedUser);
+    if (!target || !text) {
+      return reply(
+        "👤 *Per-user auto reply*\n\n" +
+        "Use: *.setautoreplyuser 2348012345678 Your custom message*\n" +
+        "Clear it with: *.setautoreplyuser 2348012345678 clear*\n" +
+        "You can also mention or quote the user."
+      );
+    }
+    if (text.toLowerCase() === "clear") {
+      const cleared = await autoReplyStore.clearUserMessage(target);
+      return cleared
+        ? reply(`✅ Per-user auto reply cleared for ${target.split("@")[0]}.`)
+        : reply("❌ MongoDB is not configured, so the per-user message was not saved.");
+    }
+    if (text.length > autoReplyStore.MAX_MESSAGE_LENGTH) {
+      return reply(`❌ The message is too long (maximum ${autoReplyStore.MAX_MESSAGE_LENGTH} characters).`);
+    }
+    const saved = await autoReplyStore.setUserMessage(target, text);
+    if (!saved) return reply("❌ MongoDB is not configured, so the per-user message was not saved.");
+    await react("✅");
+    return reply(`✅ Per-user auto reply saved for ${target.split("@")[0]}.`);
   },
 );
 

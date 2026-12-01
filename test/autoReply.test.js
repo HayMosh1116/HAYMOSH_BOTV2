@@ -3,6 +3,20 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
+const persistedUsers = new Map();
+const autoReplyStore = {
+    async getUser(jid) { return persistedUsers.get(jid) || null; },
+    async markReplied(jid, at) {
+        const current = persistedUsers.get(jid) || {};
+        persistedUsers.set(jid, { ...current, lastRepliedAt: new Date(at) });
+        return true;
+    },
+    async setUserMessage(jid, message) {
+        persistedUsers.set(jid, { ...(persistedUsers.get(jid) || {}), message });
+        return true;
+    },
+};
+
 const source = fs.readFileSync(require.resolve("../mayel/gmdFunctions2"), "utf8");
 const start = source.indexOf("const autoReplyInstalled = new WeakSet();");
 const end = source.indexOf("\n// ---- end auto reply ----", start);
@@ -13,6 +27,7 @@ const PrinceAutoReply = vm.runInNewContext(`${source.slice(start, end)}\nPrinceA
             return message?.conversation || message?.extendedTextMessage?.text || "";
         },
     },
+    autoReplyStore,
 });
 
 function createBot(settings = {}) {
@@ -85,4 +100,14 @@ test("calling the installer twice on the same socket does not add a second liste
     PrinceAutoReply(bot.Prince, { getSetting: (key, fallback) => settings[key] ?? fallback, config: {}, getPrefix: () => "." });
     await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("one", "505@s.whatsapp.net", "hello")] });
     assert.equal(bot.sent.length, 1);
+});
+
+test("a persisted per-user message overrides the global message", async () => {
+    await autoReplyStore.setUserMessage("606@s.whatsapp.net", "VIP message");
+    const bot = createBot({ AUTO_REPLY: "on", AUTO_REPLY_MESSAGE: "Global message" });
+    await bot.Prince.ev.emit("messages.upsert", {
+        type: "notify",
+        messages: [message("user-message-1", "606@s.whatsapp.net", "hello")],
+    });
+    assert.equal(bot.sent[0].content.text, "VIP message");
 });
