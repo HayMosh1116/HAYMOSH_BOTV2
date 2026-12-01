@@ -568,11 +568,7 @@ async function handlePlainReveal(Prince, ms) {
     );
     const ownerDM = Prince.user?.id ? normalizeNum(Prince.user.id) + "@s.whatsapp.net" : null;
     if (!content) {
-        const why = mediaCache.getNote(quotedKey);
-        const msg = why && /absent from node/i.test(why)
-            ? "⚠️ Media unavailable. Keep the linked phone online and resend it."
-            : why ? `⚠️ Media unavailable: ${why}.` : "⚠️ Media unavailable. Please resend it.";
-        if (ownerDM) await Prince.sendMessage(ownerDM, { text: msg });
+        if (ownerDM) await Prince.sendMessage(ownerDM, { text: mediaCache.VIEW_ONCE_UNAVAILABLE });
         return;
     }
     if (text === "wow2" || text === "lol2") {

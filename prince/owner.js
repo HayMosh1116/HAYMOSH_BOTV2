@@ -1996,13 +1996,7 @@ async function revealViewOnce(Prince, conText, targets) {
                 }
             }
             if (!entry) {
-                const why = mediaCache.getNote(quotedId);
-                if (why && /absent from node|could not decrypt/i.test(why)) {
-                    return reply("⚠️ Media unavailable. Keep the linked phone online and resend it.");
-                }
-                return reply(why
-                    ? `⚠️ Media unavailable: ${why}.`
-                    : "⚠️ Media unavailable. Please resend it.");
+                return reply(mediaCache.VIEW_ONCE_UNAVAILABLE);
             }
         }
 

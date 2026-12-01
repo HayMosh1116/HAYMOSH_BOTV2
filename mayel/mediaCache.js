@@ -13,6 +13,7 @@ const TTL_MS = 60 * 60 * 1000; // keep for 1 hour
 const MAX_ITEM = 16 * 1024 * 1024; // skip files above 16 MB
 const MAX_TOTAL = 150 * 1024 * 1024; // total memory cap
 const DOWNLOAD_TIMEOUT_MS = 30 * 1000; // never leave recovery waiting forever
+const VIEW_ONCE_UNAVAILABLE = "⚠️ View-once media unavailable. Keep the linked phone online and resend it.";
 
 const MEDIA_TYPES = ["imageMessage", "videoMessage", "audioMessage", "stickerMessage", "documentMessage"];
 
@@ -269,4 +270,4 @@ function toSendContent(entry, caption) {
     }
 }
 
-module.exports = { prefetch, get, getOrWait, waitFor, requestPlaceholderResend, isResendPending, unwrapMessage, getContextInfo, getText, hasMediaKey, toSendContent, note, getNote };
+module.exports = { prefetch, get, getOrWait, waitFor, requestPlaceholderResend, isResendPending, unwrapMessage, getContextInfo, getText, hasMediaKey, toSendContent, note, getNote, VIEW_ONCE_UNAVAILABLE };

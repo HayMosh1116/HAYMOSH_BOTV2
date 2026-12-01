@@ -115,7 +115,8 @@ test('.vv works when the command is sent in a disappearing-messages chat', async
 test('.vv on an empty placeholder says so and sends nothing', async () => {
   mediaCache.note('EMPTY', 'the message reached the bot but WhatsApp could not decrypt it (absent from node)');
   const r = await run({ viewOnceMessageV2: { message: { imageMessage: {} } } }, { id: 'EMPTY' });
-  assert.equal(r.sent.length, 0); assert.match(r.replies[0], /Media unavailable/);
+  assert.equal(r.sent.length, 0);
+  assert.equal(r.replies[0], mediaCache.VIEW_ONCE_UNAVAILABLE);
 });
 
 test('.vv rejects non-media replies', async () => {
