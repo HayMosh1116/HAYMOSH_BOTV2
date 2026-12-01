@@ -291,37 +291,69 @@ const PrinceAntiEdit = async (Prince, info) => {
 // ---- auto reply ----
 // When AUTO_REPLY is on, answers private messages with a fixed message,
 // at most once per sender per cooldown (default 6 hours).
+const autoReplyInstalled = new WeakSet();
+const autoReplyLastReply = new Map(); // sender jid -> successful reply time
+const autoReplyInFlight = new Set(); // sender jid -> currently sending
+const autoReplyHandledMessages = new Map(); // message id -> timestamp
 function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
-    const lastReply = new Map(); // sender jid -> time of the last auto reply
-    Prince.ev.on("messages.upsert", async ({ messages, type }) => {
-        try {
-            if (type !== "notify") return;
-            const m = messages?.[0];
-            if (!m?.message || m.key.fromMe) return;
-            const jid = m.key.remoteJid;
-            if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) return;
+    if (!Prince?.ev?.on || autoReplyInstalled.has(Prince)) return;
+    autoReplyInstalled.add(Prince);
+    const MESSAGE_DEDUPE_MS = 10 * 60 * 1000;
 
-            const on = (v) => ["true", "on"].includes(String(v).toLowerCase());
-            if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
-            // The AI chatbot already answers every message; do not double reply.
-            if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) return;
+    const on = (v) => ["true", "on"].includes(String(v).toLowerCase());
+    const isPrivateChat = (jid) => jid && !jid.endsWith("@g.us")
+        && !jid.endsWith("@broadcast") && !jid.endsWith("@newsletter")
+        && jid !== "status@broadcast";
+    const prune = (now) => {
+        for (const [id, timestamp] of autoReplyHandledMessages) {
+            if (now - timestamp > MESSAGE_DEDUPE_MS) autoReplyHandledMessages.delete(id);
+            else break;
+        }
+        if (autoReplyHandledMessages.size > 2000) {
+            const oldest = autoReplyHandledMessages.keys().next().value;
+            if (oldest) autoReplyHandledMessages.delete(oldest);
+        }
+    };
 
-            const content = m.message;
-            if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) return;
-            const body = content.conversation || content.extendedTextMessage?.text || "";
-            const prefix = String((getPrefix && getPrefix()) || "");
-            if (prefix && body.trim().startsWith(prefix)) return; // a command, not a chat
+    Prince.ev.on("messages.upsert", async ({ messages = [], type }) => {
+        if (type !== "notify") return;
+        for (const m of messages) {
+            try {
+                if (!m?.message || m.key?.fromMe) continue;
+                const jid = m.key?.remoteJid;
+                if (!isPrivateChat(jid)) continue;
 
-            const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
-            const now = Date.now();
-            if (now - (lastReply.get(jid) || 0) < hours * 3600000) return;
-            lastReply.set(jid, now);
+                if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) continue;
+                // The AI chatbot already answers private messages; do not double reply.
+                if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) continue;
 
-            const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-            const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
-            await Prince.sendMessage(jid, { text }, { quoted: m });
-        } catch (e) {
-            console.error("Auto-reply error:", e.message);
+                const content = m.message;
+                if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) continue;
+                const body = mediaCache.getText(content).trim();
+                const prefix = String((getPrefix && getPrefix()) || "");
+                if (prefix && body.startsWith(prefix)) continue; // a command, not a chat
+
+                const now = Date.now();
+                const messageId = m.key?.id;
+                prune(now);
+                if (messageId && autoReplyHandledMessages.has(messageId)) continue;
+                if (messageId) autoReplyHandledMessages.set(messageId, now);
+
+                const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
+                if (now - (autoReplyLastReply.get(jid) || 0) < hours * 3600000 || autoReplyInFlight.has(jid)) continue;
+
+                const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+                const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+                autoReplyInFlight.add(jid);
+                try {
+                    await Prince.sendMessage(jid, { text }, { quoted: m });
+                    autoReplyLastReply.set(jid, Date.now());
+                } finally {
+                    autoReplyInFlight.delete(jid);
+                }
+            } catch (e) {
+                console.error("Auto-reply error:", e.message);
+            }
         }
     });
 }
