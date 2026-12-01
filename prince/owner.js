@@ -1942,8 +1942,8 @@ async function revealViewOnce(Prince, conText, targets) {
     try {
         let entry = await mediaCache.getOrWait(quotedId);
 
-        // Ask the primary phone to resend an empty placeholder. The response
-        // is delivered asynchronously as another messages.upsert event.
+        // Ask the primary phone to resend the placeholder without blocking the
+        // command on Prince-baileys' 5s + 15s internal request timeout.
         if (!entry) {
             const resendKey = {
                 remoteJid: conText.from,
@@ -1953,12 +1953,11 @@ async function revealViewOnce(Prince, conText, targets) {
                 ...(ctx.participantPn ? { participantPn: ctx.participantPn } : {}),
                 ...(ctx.remoteJidAlt ? { remoteJidAlt: ctx.remoteJidAlt } : {}),
             };
-            const resend = await mediaCache.requestPlaceholderResend(Prince, resendKey);
-            if (resend.requested || resend.alreadyPending) {
-                // The library may already have issued the automatic resend when
-                // decryption failed. Its phone request can take 5s to send and
-                // up to 15s to time out, so keep listening for the same stanza.
-                entry = await mediaCache.waitFor(quotedId, 20000);
+            void mediaCache.requestPlaceholderResend(Prince, resendKey);
+            if (mediaCache.isResendPending(quotedId)) {
+                // The response is delivered asynchronously as another
+                // messages.upsert event. Do not keep .wow running for 20s.
+                entry = await mediaCache.waitFor(quotedId, 6000);
             }
         }
 
@@ -1975,30 +1974,7 @@ async function revealViewOnce(Prince, conText, targets) {
             });
         }
 
-        if (!entry) {
-            const why = mediaCache.getNote(quotedId);
-            if (why && /absent from node|could not decrypt/i.test(why)) {
-                // Prince-baileys waits 5s before sending the phone request and
-                // gives WhatsApp another 15s to return the ciphertext. A local
-                // request can otherwise suppress the next .vv retry even after
-                // that window has expired, so make one genuinely fresh attempt.
-                const retryKey = {
-                    remoteJid: conText.from,
-                    id: quotedId,
-                    fromMe: false,
-                    ...(ctx.participant ? { participant: ctx.participant } : {}),
-                    ...(ctx.participantPn ? { participantPn: ctx.participantPn } : {}),
-                    ...(ctx.remoteJidAlt ? { remoteJidAlt: ctx.remoteJidAlt } : {}),
-                };
-                const retry = await mediaCache.requestPlaceholderResend(Prince, retryKey, { force: true });
-                if (retry.requested || retry.alreadyPending) {
-                    entry = await mediaCache.waitFor(quotedId, 20000);
-                }
-            }
-            if (!entry) {
-                return reply(mediaCache.VIEW_ONCE_UNAVAILABLE);
-            }
-        }
+        if (!entry) return reply(mediaCache.VIEW_ONCE_UNAVAILABLE);
 
         const mediaType = entry.type || unwrapped?.type;
         const caption = mediaType === "audioMessage"

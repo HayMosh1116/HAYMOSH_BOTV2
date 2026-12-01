@@ -13,6 +13,7 @@ const TTL_MS = 60 * 60 * 1000; // keep for 1 hour
 const MAX_ITEM = 16 * 1024 * 1024; // skip files above 16 MB
 const MAX_TOTAL = 150 * 1024 * 1024; // total memory cap
 const DOWNLOAD_TIMEOUT_MS = 30 * 1000; // never leave recovery waiting forever
+const PERSISTENT_LOAD_TIMEOUT_MS = 1500; // recovery must not wait on an unavailable database
 const VIEW_ONCE_UNAVAILABLE = "⚠️ View-once media unavailable. Keep the linked phone online and resend it.";
 
 const MEDIA_TYPES = ["imageMessage", "videoMessage", "audioMessage", "stickerMessage", "documentMessage"];
@@ -237,7 +238,15 @@ async function getOrWait(id) {
     const cached = get(id);
     if (cached) return cached;
     try {
-        const stored = await viewOnceGridFs.load(id);
+        let timer;
+        const stored = await Promise.race([
+            viewOnceGridFs.load(id),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), PERSISTENT_LOAD_TIMEOUT_MS);
+                timer.unref?.();
+            }),
+        ]);
+        if (timer) clearTimeout(timer);
         if (stored) return remember(id, stored);
     } catch (error) {
         console.warn(`[VIEW-ONCE] GridFS load failed for ${id}: ${error.message}`);
