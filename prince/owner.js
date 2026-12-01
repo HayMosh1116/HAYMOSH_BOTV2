@@ -1998,11 +1998,11 @@ async function revealViewOnce(Prince, conText, targets) {
             if (!entry) {
                 const why = mediaCache.getNote(quotedId);
                 if (why && /absent from node|could not decrypt/i.test(why)) {
-                    return reply("⚠️ WhatsApp sent only an empty placeholder twice. Keep the linked phone online with WhatsApp open, then resend the view-once media and reply to that new message with .vv. If normal photos also fail, unlink and re-pair this bot device.");
+                    return reply("⚠️ Media unavailable. Keep the linked phone online and resend it.");
                 }
                 return reply(why
-                    ? `⚠️ I couldn't recover that media: ${why}.`
-                    : "⚠️ I couldn't recover that media. The bot has no record of it arriving. It was probably sent while the bot was offline or restarting, because media is only kept in memory for about an hour. Ask for it to be sent again and reply to the new one.");
+                    ? `⚠️ Media unavailable: ${why}.`
+                    : "⚠️ Media unavailable. Please resend it.");
             }
         }
 

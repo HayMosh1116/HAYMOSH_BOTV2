@@ -418,7 +418,7 @@ let lastDecryptLogAt = 0;
 
 const PrinceViewOnce = (Prince) => {
     // One listener handles caching, reactions and plain wow/lol replies.
-    Prince.ev.on("messages.upsert", async ({ messages }) => {
+    Prince.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         for (const ms of messages || []) {
             try {
                 if (ms?.key?.id && !ms.message) {
@@ -433,7 +433,8 @@ const PrinceViewOnce = (Prince) => {
                     // Ask the primary phone to resend ciphertext placeholders. Include
                     // group messages too; their key must retain participant.
                     const needsResend = Number(ms.messageStubType) === 2
-                        || /absent from node|bad mac|no session found/i.test(detail);
+                        || /absent from node|bad mac|no session found|cannot decrypt/i.test(detail)
+                        || (!detail && (upsertType === "notify" || !upsertType));
                     const jid = ms.key.remoteJid || "";
                     if (needsResend && jid && !jid.endsWith("@broadcast")
                         && !jid.endsWith("@newsletter") && jid !== "status@broadcast") {
@@ -537,8 +538,8 @@ async function handlePlainReveal(Prince, ms) {
     if (!content) {
         const why = mediaCache.getNote(quotedKey);
         const msg = why && /absent from node/i.test(why)
-            ? "⚠️ WhatsApp only sent the bot an empty placeholder for that view-once, so there is nothing to recover."
-            : why ? `⚠️ I couldn't recover that view-once media: ${why}.` : "⚠️ That view-once media is no longer available to download.";
+            ? "⚠️ Media unavailable. Keep the linked phone online and resend it."
+            : why ? `⚠️ Media unavailable: ${why}.` : "⚠️ Media unavailable. Please resend it.";
         if (ownerDM) await Prince.sendMessage(ownerDM, { text: msg });
         return;
     }

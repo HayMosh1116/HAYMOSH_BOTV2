@@ -7,6 +7,7 @@
 
 const { downloadMediaMessage } = require("prince-baileys");
 const logger = require("prince-baileys/lib/Utils/logger").default.child({});
+const viewOnceGridFs = require("./viewOnceGridFs");
 
 const TTL_MS = 60 * 60 * 1000; // keep for 1 hour
 const MAX_ITEM = 16 * 1024 * 1024; // skip files above 16 MB
@@ -154,6 +155,15 @@ function get(id) {
     return v;
 }
 
+function remember(id, entry) {
+    const previous = cache.get(id);
+    if (previous) totalBytes -= previous.buffer.length;
+    cache.set(id, entry);
+    totalBytes += entry.buffer.length;
+    evict();
+    return entry;
+}
+
 /**
  * Downloads and caches the media of a message (if any). Safe to call many
  * times: repeated or concurrent calls for the same id reuse the result.
@@ -167,7 +177,7 @@ function prefetch(Prince, ms) {
         if (existing) return Promise.resolve(existing);
         if (pending.has(id)) return pending.get(id);
 
-        const { type, media } = unwrapMessage(ms.message);
+        const { type, media, viewOnce } = unwrapMessage(ms.message);
         if (!type || !hasMediaKey(media)) {
             if (type) note(id, "the message reached the bot without its media key (WhatsApp stripped it)");
             return Promise.resolve(null);
@@ -199,9 +209,12 @@ function prefetch(Prince, ms) {
                 if (!Buffer.isBuffer(buffer) || !buffer.length || buffer.length > MAX_ITEM) return null;
                 const entry = { buffer, type, media, ts: Date.now() };
                 notes.delete(id);
-                cache.set(id, entry);
-                totalBytes += buffer.length;
-                evict();
+                remember(id, entry);
+                if (viewOnce) {
+                    viewOnceGridFs.save(id, entry).catch((error) => {
+                        console.warn(`[VIEW-ONCE] GridFS save failed for ${id}: ${error.message}`);
+                    });
+                }
                 return entry;
             })
             .catch((e) => {
@@ -220,7 +233,15 @@ function prefetch(Prince, ms) {
 /** Waits for an in-flight download, or returns the cached entry. */
 async function getOrWait(id) {
     if (pending.has(id)) await pending.get(id);
-    return get(id);
+    const cached = get(id);
+    if (cached) return cached;
+    try {
+        const stored = await viewOnceGridFs.load(id);
+        if (stored) return remember(id, stored);
+    } catch (error) {
+        console.warn(`[VIEW-ONCE] GridFS load failed for ${id}: ${error.message}`);
+    }
+    return null;
 }
 
 /** Wait briefly for a placeholder-resend response to arrive as a new upsert. */
