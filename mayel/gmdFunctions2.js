@@ -513,8 +513,10 @@ async function handlePlainReveal(Prince, ms) {
     if (!["wow", "lol", "wow2", "lol2"].includes(text)) return;
     if (!isOwnerMsg(Prince, ms)) return;
 
-    const ctx = mediaCache.getContextInfo(ms.message);
-    const quotedKey = ctx?.stanzaId;
+    const ctx = mediaCache.getContextInfo(ms.message)
+        || mediaCache.getContextInfo(ms.message?.extendedTextMessage?.contextInfo)
+        || {};
+    const quotedKey = ctx?.stanzaId || ctx?.messageId || ctx?.quotedMessage?.key?.id;
     if (!quotedKey) return;
 
     let fallback = null;

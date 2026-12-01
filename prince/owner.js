@@ -1914,9 +1914,14 @@ async function revealViewOnce(Prince, conText, targets) {
     if (!isSuperUser) return reply("❌ Owner Only Command!");
 
     // Read the reply data through any wrapper (disappearing-message chats,
-    // messages sent from the linked phone, captions on media, etc.).
-    const ctx = mediaCache.getContextInfo(mek.message) || {};
-    const quotedId = ctx.stanzaId;
+    // messages sent from the linked phone, captions on media, etc.). Keep the
+    // dispatcher-provided fields as fallbacks for device-sent replies where
+    // the normalized message omits part of the quoted payload.
+    const ctx = mediaCache.getContextInfo(mek.message)
+        || mediaCache.getContextInfo(conText.quotedMsg)
+        || mediaCache.getContextInfo(conText.quoted)
+        || {};
+    const quotedId = ctx.stanzaId || ctx.messageId || ctx.quotedMessage?.key?.id;
     if (!quotedId) {
         return reply("❌ Please reply directly to a View Once image, video, or audio message.");
     }
@@ -1940,7 +1945,14 @@ async function revealViewOnce(Prince, conText, targets) {
         // Ask the primary phone to resend an empty placeholder. The response
         // is delivered asynchronously as another messages.upsert event.
         if (!entry) {
-            const resendKey = { remoteJid: conText.from, id: quotedId, fromMe: false, ...(ctx.participant ? { participant: ctx.participant } : {}) };
+            const resendKey = {
+                remoteJid: conText.from,
+                id: quotedId,
+                fromMe: false,
+                ...(ctx.participant ? { participant: ctx.participant } : {}),
+                ...(ctx.participantPn ? { participantPn: ctx.participantPn } : {}),
+                ...(ctx.remoteJidAlt ? { remoteJidAlt: ctx.remoteJidAlt } : {}),
+            };
             const resend = await mediaCache.requestPlaceholderResend(Prince, resendKey);
             if (resend.requested || resend.alreadyPending) {
                 // The library may already have issued the automatic resend when

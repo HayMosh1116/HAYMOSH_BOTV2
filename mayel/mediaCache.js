@@ -34,7 +34,15 @@ async function requestPlaceholderResend(Prince, key) {
     if (typeof Prince?.requestPlaceholderResend !== 'function' || !key?.remoteJid || !key?.id) return { requested: false };
     const requestKey = key.remoteJid + '|' + key.id;
     if (resendRequests.has(requestKey)) return resendRequests.get(requestKey);
-    const messageKey = { remoteJid: key.remoteJid, id: key.id, fromMe: Boolean(key.fromMe), ...(key.participant ? { participant: key.participant } : {}) };
+    const messageKey = {
+        remoteJid: key.remoteJid,
+        id: key.id,
+        fromMe: Boolean(key.fromMe),
+        ...(key.participant ? { participant: key.participant } : {}),
+        ...(key.participantPn ? { participantPn: key.participantPn } : {}),
+        ...(key.participantAlt ? { participantAlt: key.participantAlt } : {}),
+        ...(key.remoteJidAlt ? { remoteJidAlt: key.remoteJidAlt } : {}),
+    };
     const request = Promise.resolve().then(() => Prince.requestPlaceholderResend(messageKey))
         .then((requestId) => requestId === undefined
             ? ({ requested: false, alreadyPending: true })
@@ -87,13 +95,23 @@ function unwrapMessage(message) {
 }
 
 // Finds the contextInfo (quote/reply data) of a message, whatever wrapper
-// (ephemeral, device-sent, view-once...) or content type it uses.
+// (ephemeral, device-sent, view-once...) or content type it uses. WhatsApp
+// has shipped several shapes for the same reply, so do not assume that
+// contextInfo is a direct child of the first unwrapped message object.
 function getContextInfo(message) {
-    const { message: m } = unwrapMessage(message);
-    for (const value of Object.values(m || {})) {
-        if (value && typeof value === "object" && value.contextInfo) return value.contextInfo;
-    }
-    return null;
+    const root = message?.message || message || {};
+    const seen = new Set();
+    const visit = (value, depth) => {
+        if (!value || typeof value !== "object" || depth > 8 || seen.has(value)) return null;
+        seen.add(value);
+        if (value.contextInfo && typeof value.contextInfo === "object") return value.contextInfo;
+        for (const child of Object.values(value)) {
+            const found = visit(child, depth + 1);
+            if (found) return found;
+        }
+        return null;
+    };
+    return visit(root, 0);
 }
 
 // Plain text of a message (conversation / extended text / captions), unwrapped.

@@ -42,6 +42,7 @@ test('reply data is found through disappearing-message and caption wrappers', ()
   const ctx = { stanzaId: 'Q1', quotedMessage: img() };
   assert.equal(mediaCache.getContextInfo({ ephemeralMessage: { message: { extendedTextMessage: { text: '.vv', contextInfo: ctx } } } }), ctx);
   assert.equal(mediaCache.getContextInfo({ videoMessage: { caption: '.vv', contextInfo: ctx } }), ctx);
+  assert.equal(mediaCache.getContextInfo({ deviceSentMessage: { message: { messageContextInfo: { contextInfo: ctx } } } }), ctx);
   assert.equal(mediaCache.getText({ ephemeralMessage: { message: { extendedTextMessage: { text: 'wow' } } } }), 'wow');
 });
 
