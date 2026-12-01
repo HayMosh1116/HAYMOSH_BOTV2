@@ -30,9 +30,10 @@ function note(id, text) {
 // Ask the primary phone to resend a message that arrived as an empty placeholder.
 // Group requests retain participant; the response arrives as another messages.upsert.
 const resendRequests = new Map();
-async function requestPlaceholderResend(Prince, key) {
+async function requestPlaceholderResend(Prince, key, options = {}) {
     if (typeof Prince?.requestPlaceholderResend !== 'function' || !key?.remoteJid || !key?.id) return { requested: false };
     const requestKey = key.remoteJid + '|' + key.id;
+    if (options.force) resendRequests.delete(requestKey);
     if (resendRequests.has(requestKey)) return resendRequests.get(requestKey);
     const messageKey = {
         remoteJid: key.remoteJid,

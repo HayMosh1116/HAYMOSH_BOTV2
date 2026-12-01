@@ -1978,11 +1978,32 @@ async function revealViewOnce(Prince, conText, targets) {
         if (!entry) {
             const why = mediaCache.getNote(quotedId);
             if (why && /absent from node|could not decrypt/i.test(why)) {
-                return reply("⚠️ WhatsApp delivered an empty placeholder to the bot. I requested the original message again from the linked phone, but it has not arrived yet. Wait a few seconds and try .vv again. If it still fails, ask the sender to resend it as a normal photo, video, or audio.");
+                // Prince-baileys waits 5s before sending the phone request and
+                // gives WhatsApp another 15s to return the ciphertext. A local
+                // request can otherwise suppress the next .vv retry even after
+                // that window has expired, so make one genuinely fresh attempt.
+                const retryKey = {
+                    remoteJid: conText.from,
+                    id: quotedId,
+                    fromMe: false,
+                    ...(ctx.participant ? { participant: ctx.participant } : {}),
+                    ...(ctx.participantPn ? { participantPn: ctx.participantPn } : {}),
+                    ...(ctx.remoteJidAlt ? { remoteJidAlt: ctx.remoteJidAlt } : {}),
+                };
+                const retry = await mediaCache.requestPlaceholderResend(Prince, retryKey, { force: true });
+                if (retry.requested || retry.alreadyPending) {
+                    entry = await mediaCache.waitFor(quotedId, 20000);
+                }
             }
-            return reply(why
-                ? `⚠️ I couldn't recover that media: ${why}.`
-                : "⚠️ I couldn't recover that media. The bot has no record of it arriving. It was probably sent while the bot was offline or restarting, because media is only kept in memory for about an hour. Ask for it to be sent again and reply to the new one.");
+            if (!entry) {
+                const why = mediaCache.getNote(quotedId);
+                if (why && /absent from node|could not decrypt/i.test(why)) {
+                    return reply("⚠️ WhatsApp sent only an empty placeholder twice. Keep the linked phone online with WhatsApp open, then resend the view-once media and reply to that new message with .vv. If normal photos also fail, unlink and re-pair this bot device.");
+                }
+                return reply(why
+                    ? `⚠️ I couldn't recover that media: ${why}.`
+                    : "⚠️ I couldn't recover that media. The bot has no record of it arriving. It was probably sent while the bot was offline or restarting, because media is only kept in memory for about an hour. Ask for it to be sent again and reply to the new one.");
+            }
         }
 
         const mediaType = entry.type || unwrapped?.type;
