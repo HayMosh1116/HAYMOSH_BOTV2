@@ -539,10 +539,10 @@ async function startPrince() {
             },
             getMessage: async (key) => {
                 if (store) {
-                    const msg = store.loadMessage(key.remoteJid, key.id);
+                    const msg = store.loadMessage(key.remoteJid, key.id, key);
                     return msg?.message || undefined;
                 }
-                return { conversation: "Error occurred" };
+                return undefined;
             },
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
