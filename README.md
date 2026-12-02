@@ -241,3 +241,15 @@ The bot can use the public Sportify API for Spotify catalogue information and ti
 
 The existing `.play` and `.spotify` audio download commands remain on their existing download providers because Sportify supplies catalogue data and lyrics, not audio download URLs. Set `SPORTIFY_API_URL` only if you want to use a different compatible Sportify API host.
 
+
+## ✏️ Encrypted Message Edit Support
+
+The pinned `prince-baileys` 2.5.8 fork is compatibility-patched during `npm install` / `npm ci` so encrypted WhatsApp `MESSAGE_EDIT` envelopes can be decrypted and emitted through the existing `messages.update` event. The patch preserves the original message secret when linked-device messages are unwrapped and keeps original-message lookups scoped to the same chat and message direction.
+
+**Important:** WhatsApp edits can only be decrypted when the bot has the original message saved and its `messageContextInfo.messageSecret` is available. Edits to messages sent before the bot was paired, or messages that were never stored, are safely skipped. The patch is pinned to the existing `gifted-baileys@2.5.8` fork and fails installation rather than applying to an unexpected dependency version.
+
+Run the regression tests with:
+
+```bash
+npm test
+```
