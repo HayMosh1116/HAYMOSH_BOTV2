@@ -1,0 +1,88 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+function replaceExactlyOnce(source, before, after, label) {
+  const count = source.split(before).length - 1;
+  if (count !== 1) {
+    if (source.includes(label)) return source;
+    throw new Error("Cannot safely patch prince-baileys: expected one " + label + " anchor, found " + count);
+  }
+  return source.replace(before, after);
+}
+
+function patch() {
+  const entry = require.resolve("prince-baileys");
+  const packageRoot = path.dirname(path.dirname(entry));
+  const utilsDir = path.join(packageRoot, "lib", "Utils");
+  const socketDir = path.join(packageRoot, "lib", "Socket");
+  const processPath = path.join(utilsDir, "process-message.js");
+  const chatsPath = path.join(socketDir, "chats.js");
+  const decodePath = path.join(utilsDir, "decode-wa-message.js");
+
+  for (const file of [processPath, chatsPath, decodePath]) {
+    if (!fs.existsSync(file)) throw new Error("Unsupported prince-baileys layout: " + file);
+  }
+
+  let processSource = fs.readFileSync(processPath, "utf8");
+  if (!processSource.includes("HAYWHY_ENCRYPTED_EDIT_COMPAT")) {
+    processSource = replaceExactlyOnce(
+      processSource,
+      'const crypto_1 = require("./crypto");',
+      'const crypto_1 = require("./crypto");\nconst encrypted_edit_1 = require("./encrypted-message-edit"); // HAYWHY_ENCRYPTED_EDIT_COMPAT',
+      "process-message crypto import"
+    );
+    processSource = replaceExactlyOnce(
+      processSource,
+      '!(normalizedContent === null || normalizedContent === void 0 ? void 0 : normalizedContent.pollUpdateMessage));',
+      '!(normalizedContent === null || normalizedContent === void 0 ? void 0 : normalizedContent.pollUpdateMessage) &&\n        !(0, encrypted_edit_1.isEncryptedMessageEdit)(normalizedContent));',
+      "real-message filter"
+    );
+    processSource = replaceExactlyOnce(
+      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }) => {',
+      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options, getMessage }) => {',
+      "processMessage options"
+    );
+    processSource = replaceExactlyOnce(
+      '    const protocolMsg = content === null || content === void 0 ? void 0 : content.protocolMessage;\n    if (protocolMsg) {',
+      '    const protocolMsg = content === null || content === void 0 ? void 0 : content.protocolMessage;\n    if ((0, encrypted_edit_1.isEncryptedMessageEdit)(content)) {\n        try {\n            const update = await (0, encrypted_edit_1.processEncryptedMessageEdit)({ message, envelope: content.secretEncryptedMessage, getMessage, meId, meLid: creds.me?.lid, logger });\n            if (update) ev.emit("messages.update", [update]);\n        }\n        catch (err) {\n            logger?.warn?.({ err }, "encrypted message edit processing failed");\n        }\n    }\n    if (protocolMsg) {',
+      "encrypted edit dispatch"
+    );
+    fs.writeFileSync(processPath, processSource);
+  }
+
+  let chatsSource = fs.readFileSync(chatsPath, "utf8");
+  if (!chatsSource.includes("HAYWHY_ENCRYPTED_EDIT_COMPAT")) {
+    chatsSource = replaceExactlyOnce(
+      chatsSource,
+      '                options: config.options\n            })',
+      '                options: config.options,\n                getMessage: config.getMessage // HAYWHY_ENCRYPTED_EDIT_COMPAT\n            })',
+      "process-message getMessage option"
+    );
+    fs.writeFileSync(chatsPath, chatsSource);
+  }
+
+  let decodeSource = fs.readFileSync(decodePath, "utf8");
+  if (!decodeSource.includes("HAYWHY_PRESERVE_OUTER_MESSAGE_SECRET")) {
+    decodeSource = replaceExactlyOnce(
+      decodeSource,
+      '                        msg = ((_a = msg.deviceSentMessage) === null || _a === void 0 ? void 0 : _a.message) || msg;',
+      '                        if (msg.deviceSentMessage && msg.deviceSentMessage.message) {\n                            const outerMessage = msg;\n                            const innerMessage = msg.deviceSentMessage.message;\n                            msg = { ...outerMessage, ...innerMessage, ...(outerMessage.messageContextInfo || innerMessage.messageContextInfo ? { messageContextInfo: { ...outerMessage.messageContextInfo, ...innerMessage.messageContextInfo } } : {}) };\n                        } // HAYWHY_PRESERVE_OUTER_MESSAGE_SECRET',
+      "linked-device message unwrap"
+    );
+    fs.writeFileSync(decodePath, decodeSource);
+  }
+
+  const helperPath = path.join(utilsDir, "encrypted-message-edit.js");
+  const helper = path.join(__dirname, "encrypted-message-edit.js");
+  fs.copyFileSync(helper, helperPath);
+  console.log("[HAYWHY] Encrypted message-edit compatibility patch applied.");
+}
+
+try {
+  patch();
+} catch (err) {
+  console.error("[HAYWHY] Failed to patch pinned prince-baileys safely:", err.message);
+  process.exitCode = 1;
+}
