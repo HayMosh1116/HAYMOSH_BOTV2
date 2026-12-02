@@ -248,7 +248,7 @@ The pinned `prince-baileys` 2.5.8 fork is compatibility-patched during `npm inst
 
 **Important:** WhatsApp edits can only be decrypted when the bot has the original message saved and its `messageContextInfo.messageSecret` is available. Edits to messages sent before the bot was paired, or messages that were never stored, are safely skipped. The patch is pinned to the existing `gifted-baileys@2.5.8` fork and fails installation rather than applying to an unexpected dependency version.
 
-Run the regression tests with:
+Run the full regression suite locally; GitHub Actions also runs it on pull requests:
 
 ```bash
 npm test
