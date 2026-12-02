@@ -833,7 +833,13 @@ async function startPrince() {
             console.log(`[ANTIEDIT] messages.upsert received count=${messages.length}`);
             for (const ms of messages) {
               try {
-                // console.log(ms); ///////////////////////////////////
+                // Log structure only (never message text, IDs, or JIDs) so encrypted/edit payloads can be identified safely.
+                const msgBody = ms?.message;
+                const secretBody = msgBody?.secretEncryptedMessage;
+                const protocolBody = msgBody?.protocolMessage;
+                console.log(
+                    `[ANTIEDIT] upsert shape messageKeys=${Object.keys(msgBody || {}).join(",") || "none"} secretKeys=${Object.keys(secretBody || {}).join(",") || "none"} protocolType=${protocolBody?.type ?? "none"} hasEditedMessage=${Boolean(protocolBody?.editedMessage || msgBody?.editedMessage)}`
+                );
                 if (!ms?.message) continue;
 
                 const { key } = ms;
@@ -956,6 +962,12 @@ async function startPrince() {
             console.log(`[ANTIEDIT] messages.update received count=${batch.length}`);
             for (const u of batch) {
                 try {
+                    const updateBody = u?.update?.message || u?.message || u?.update;
+                    const secretBody = updateBody?.secretEncryptedMessage;
+                    const protocolBody = updateBody?.protocolMessage;
+                    console.log(
+                        `[ANTIEDIT] update shape updateKeys=${Object.keys(u?.update || {}).join(",") || "none"} messageKeys=${Object.keys(updateBody || {}).join(",") || "none"} secretKeys=${Object.keys(secretBody || {}).join(",") || "none"} protocolType=${protocolBody?.type ?? "none"} hasEditedMessage=${Boolean(protocolBody?.editedMessage || updateBody?.editedMessage)}`
+                    );
                     const edit = getEditUpdateInfo(u);
                     if (!edit) {
                         // Safe diagnostic: deliberately log only routing metadata, never message text.
