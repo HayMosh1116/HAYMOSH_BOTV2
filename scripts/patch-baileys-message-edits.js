@@ -44,7 +44,8 @@ function patch() {
       "real-message filter"
     );
     processSource = replaceExactlyOnce(
-      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }) => {',
+      processSource,
+      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }) =>',
       'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options, getMessage }) => {',
       "processMessage options"
     );
