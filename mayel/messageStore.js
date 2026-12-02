@@ -53,12 +53,32 @@ class gmdStore {
     while (map.size > limit) map.delete(map.keys().next().value);
   }
 
-  loadMessage(jid, id) {
+  loadMessage(jid, id, expectedKey) {
     const chatMessages = this.messages.get(String(jid || ""));
     const direct = chatMessages?.get(String(id || ""));
-    if (direct) return direct;
-    // WhatsApp retry requests can use a LID/device-suffixed JID.
+    if (direct) {
+      if (!expectedKey || this._matchesMessageKey(direct, expectedKey)) return direct;
+      return null;
+    }
+
+    // Do not use the ID-only index for security-sensitive lookups. Message IDs
+    // are not a sufficient boundary between conversations or message authors.
+    if (expectedKey) return null;
+
+    // Legacy retry callers may use a LID/device-suffixed JID. Keep this
+    // compatibility fallback only for callers that did not provide a key.
     return this.byId.get(String(id || "")) || null;
+  }
+
+  _matchesMessageKey(message, expectedKey) {
+    const actual = message?.key;
+    if (!actual || !expectedKey) return false;
+    if (String(actual.id || "") !== String(expectedKey.id || "")) return false;
+    if (String(actual.remoteJid || "") !== String(expectedKey.remoteJid || "")) return false;
+    if (Boolean(actual.fromMe) !== Boolean(expectedKey.fromMe)) return false;
+    if (expectedKey.participant !== undefined &&
+        String(actual.participant || "") !== String(expectedKey.participant || "")) return false;
+    return true;
   }
 
   saveMessage(jid, message) {
