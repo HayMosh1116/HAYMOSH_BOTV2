@@ -611,6 +611,24 @@ async function startPrince() {
             console.warn("Could not register the status stanza handler:", error?.message || error);
         }
 
+        // Temporary, content-free diagnostics: confirm whether raw incoming message
+        // stanzas reach the Baileys socket before its decrypt/decode pipeline.
+        // This listener is observational only; it does not ack, mutate, or consume nodes.
+        let rawMessageDiagCount = 0;
+        try {
+            Prince.ws.on("CB:message", (node) => {
+                if (Prince !== thisPrince) return;
+                rawMessageDiagCount += 1;
+                const children = Array.isArray(node?.content) ? node.content : [];
+                const hasEncryptedPayload = children.some((child) => child?.tag === "enc");
+                console.log(
+                    `[WA-RAW-MESSAGE] stanza=${rawMessageDiagCount} idPresent=${!!node?.attrs?.id} encryptedPayload=${hasEncryptedPayload}`
+                );
+            });
+        } catch (error) {
+            console.warn("[WA-RAW-MESSAGE] Could not register diagnostic listener:", error?.message || error);
+        }
+
         let devPingConnectionStatus = "connecting";
 
         // Normalize every outgoing mention at the socket boundary. This keeps
