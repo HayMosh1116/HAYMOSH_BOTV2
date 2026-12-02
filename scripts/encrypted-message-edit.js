@@ -74,10 +74,9 @@ async function processEncryptedMessageEdit({ message, envelope, getMessage, meId
   // The sender of an edit is also the author of the original message.
   // Keep the lookup scoped to the current chat and direction; getMessage must
   // return the original message with messageContextInfo.messageSecret intact.
-  const remoteJids = expandJids([message.key.remoteJid]);
-  const participantJids = message.key.participant
-    ? expandJids([message.key.participant])
-    : [undefined];
+  const remoteJids = expandJids([message.key.remoteJid, message.key.senderLid, message.key.senderPn]);
+  const participantValues = [message.key.participant, message.key.participantLid, message.key.participantPn].filter(Boolean);
+  const participantJids = participantValues.length ? expandJids(participantValues) : [undefined];
   if (!remoteJids.length) remoteJids.push(message.key.remoteJid);
   if (!participantJids.length) participantJids.push(message.key.participant);
 
@@ -117,7 +116,7 @@ async function processEncryptedMessageEdit({ message, envelope, getMessage, meId
 
   const editorJids = message.key.fromMe
     ? [meId, meLid]
-    : [message.key.participant, message.key.remoteJid];
+    : [message.key.participant, message.key.participantLid, message.key.participantPn, message.key.senderLid, message.key.senderPn, message.key.remoteJid];
   const originalSenderJids = targetKey.fromMe
     ? [meId, meLid]
     : [targetKey.participant, targetKey.remoteJid, ...editorJids];
