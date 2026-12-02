@@ -68,7 +68,7 @@ function patch() {
     decodeSource = replaceExactlyOnce(
       decodeSource,
       '                        msg = ((_a = msg.deviceSentMessage) === null || _a === void 0 ? void 0 : _a.message) || msg;',
-      '                        if (msg.deviceSentMessage && msg.deviceSentMessage.message) {\n                            const outerMessage = msg;\n                            const innerMessage = msg.deviceSentMessage.message;\n                            msg = { ...outerMessage, ...innerMessage, ...(outerMessage.messageContextInfo || innerMessage.messageContextInfo ? { messageContextInfo: { ...outerMessage.messageContextInfo, ...innerMessage.messageContextInfo } } : {}) };\n                        } // HAYWHY_PRESERVE_OUTER_MESSAGE_SECRET',
+      '                        if (msg.deviceSentMessage && msg.deviceSentMessage.message) {\n                            const outerMessage = { ...msg };\n                            delete outerMessage.deviceSentMessage;\n                            const innerMessage = msg.deviceSentMessage.message;\n                            msg = { ...outerMessage, ...innerMessage, ...(outerMessage.messageContextInfo || innerMessage.messageContextInfo ? { messageContextInfo: { ...outerMessage.messageContextInfo, ...innerMessage.messageContextInfo } } : {}) };\n                        } // HAYWHY_PRESERVE_OUTER_MESSAGE_SECRET',
       "linked-device message unwrap"
     );
     fs.writeFileSync(decodePath, decodeSource);
