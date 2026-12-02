@@ -104,7 +104,7 @@ async function processEncryptedMessageEdit({ message, envelope, getMessage, meId
     if (original) break;
   }
   if (!original || !originalKey) {
-    logger?.debug?.({ targetId: targetKey.id }, "original message not found for encrypted edit");
+    logger?.debug?.("original message not found for encrypted edit");
     return undefined;
   }
 
