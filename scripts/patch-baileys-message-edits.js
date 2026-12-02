@@ -15,6 +15,10 @@ function replaceExactlyOnce(source, before, after, label) {
 function patch() {
   const entry = require.resolve("prince-baileys");
   const packageRoot = path.dirname(path.dirname(entry));
+  const dependency = require(path.join(packageRoot, "package.json"));
+  if (dependency.name !== "gifted-baileys" || dependency.version !== "2.5.8") {
+    throw new Error("Expected the pinned gifted-baileys 2.5.8 fork; found " + dependency.name + " " + dependency.version);
+  }
   const utilsDir = path.join(packageRoot, "lib", "Utils");
   const socketDir = path.join(packageRoot, "lib", "Socket");
   const processPath = path.join(utilsDir, "process-message.js");
