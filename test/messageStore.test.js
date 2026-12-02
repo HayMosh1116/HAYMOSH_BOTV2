@@ -66,3 +66,28 @@ test('bind safely handles absent event arrays and caps bulk contacts/chats', () 
     store.destroy();
   }
 });
+
+test('strict message lookup never returns content from another direction or conversation', () => {
+  const store = new gmdStore({ maxMessages: 10, maxChats: 10, maxContacts: 10 });
+  try {
+    const original = { ...msg('chat-a@s.whatsapp.net', 'same-id'), key: {
+      remoteJid: 'chat-a@s.whatsapp.net', id: 'same-id', fromMe: true
+    }};
+    store.saveMessage(original.key.remoteJid, original);
+
+    assert.equal(store.loadMessage('chat-a@s.whatsapp.net', 'same-id', {
+      remoteJid: 'chat-a@s.whatsapp.net', id: 'same-id', fromMe: true
+    }), original);
+    assert.equal(store.loadMessage('chat-a@s.whatsapp.net', 'same-id', {
+      remoteJid: 'chat-a@s.whatsapp.net', id: 'same-id', fromMe: false
+    }), null);
+    assert.equal(store.loadMessage('chat-b@s.whatsapp.net', 'same-id', {
+      remoteJid: 'chat-b@s.whatsapp.net', id: 'same-id', fromMe: true
+    }), null);
+    assert.equal(store.loadMessage('chat-b@s.whatsapp.net', 'same-id', {
+      remoteJid: 'chat-b@s.whatsapp.net', id: 'same-id', fromMe: true, participant: 'other'
+    }), null);
+  } finally {
+    store.destroy();
+  }
+});
