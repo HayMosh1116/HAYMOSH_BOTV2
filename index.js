@@ -67,41 +67,64 @@ const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
 function getEditInfo(message, fallbackKey) {
-    // The event buffer can merge a messages.update into the original
-    // messages.upsert. In that case the protocol envelope is gone and the
-    // edit is exposed directly as message.editedMessage.
-    const mergedEdited = message?.editedMessage?.message || message?.editedMessage;
-    if (mergedEdited && fallbackKey?.id) {
-        return { originalId: fallbackKey.id, newMessage: mergedEdited };
-    }
+    // The event buffer can attach update payloads to the upsert wrapper OR
+    // merge editedMessage directly into the message object.
     const candidates = [
-        message?.protocolMessage,
-        message?.editedMessage?.message?.protocolMessage,
-        message?.editedMessage?.protocolMessage,
-    ];
-    const isEdit = (pm) => pm && (pm.type === 14 || pm.type === "14" || pm.type === "MESSAGE_EDIT");
-    const pm = candidates.find(isEdit);
-    if (!pm?.key?.id || !pm.editedMessage) return null;
-    return { originalId: pm.key.id, newMessage: pm.editedMessage.message || pm.editedMessage };
+        message,
+        message?.message,
+        message?.update,
+        message?.update?.message,
+        message?.message?.update,
+        message?.message?.update?.message,
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        const protocol = candidate.protocolMessage;
+        const directEdited = candidate.editedMessage?.message || candidate.editedMessage;
+        const protocolType = protocol?.type;
+        const isProtocolEdit = protocolType === 14 || protocolType === "14" || protocolType === "MESSAGE_EDIT";
+        const edited = isProtocolEdit
+            ? (protocol.editedMessage?.message || protocol.editedMessage)
+            : directEdited;
+        if (!edited) continue;
+        const targetKey = (isProtocolEdit && protocol.key) || fallbackKey || candidate.key || message?.key;
+        if (!targetKey?.id) continue;
+        return {
+            originalId: targetKey.id,
+            chatJid: targetKey.remoteJid || fallbackKey?.remoteJid || message?.key?.remoteJid,
+            newMessage: edited,
+            key: targetKey,
+        };
+    }
+    return null;
 }
 
 function getEditUpdateInfo(update) {
-    const message = update?.update?.message || update?.message;
-    const protocol = message?.protocolMessage;
-    const edited = message?.editedMessage?.message
-        || message?.editedMessage
-        || protocol?.editedMessage?.message
-        || protocol?.editedMessage;
-    // Prince-baileys normalizes MESSAGE_EDIT into messages.update as
-    // update.message.editedMessage.message, without retaining protocolMessage.
-    const normalizedEdit = !!message?.editedMessage;
-    const protocolEdit = protocol && (protocol.type === 14 || protocol.type === "14" || protocol.type === "MESSAGE_EDIT");
-    if (!edited || (!normalizedEdit && !protocolEdit)) return null;
-    const key = protocol?.key || update?.key;
-    if (!key?.id || !key?.remoteJid) return null;
-    return { originalId: key.id, chatJid: key.remoteJid, newMessage: edited };
+    const candidates = [
+        update?.update?.message,
+        update?.message,
+        update?.editedMessage,
+        update?.update,
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        const protocol = candidate.protocolMessage;
+        const directEdited = candidate.editedMessage?.message || candidate.editedMessage;
+        const protocolType = protocol?.type;
+        const isProtocolEdit = protocolType === 14 || protocolType === "14" || protocolType === "MESSAGE_EDIT";
+        const edited = isProtocolEdit
+            ? (protocol.editedMessage?.message || protocol.editedMessage)
+            : directEdited;
+        if (!edited) continue;
+        const key = (isProtocolEdit && protocol.key) || update?.key || candidate.key;
+        if (!key?.id) continue;
+        return {
+            originalId: key.id,
+            chatJid: key.remoteJid || update?.key?.remoteJid,
+            newMessage: edited,
+            key,
+        };
+    }
+    return null;
 }
-
 const {
     Sticker,
     createSticker,
@@ -739,29 +762,39 @@ async function startPrince() {
         // When someone edits a message, send the owner the text before and after.
         // Setting: ANTIEDIT = chat / group / all / off, with a per-group override.
         const handledEdits = new Map(); // "id|text" -> time, so one edit alerts only once
+        const normalizeEditJid = (jid) => String(jid || "").toLowerCase().replace(/:\\d+(?=@)/g, "");
         const processEdit = async ({ chatJid, originalId, newMessage, sender }) => {
             try {
                 if (!chatJid || !originalId || !newMessage || chatJid === "status@broadcast") return;
-
-                const editedText =
-                    newMessage.conversation ||
-                    newMessage.extendedTextMessage?.text ||
-                    newMessage.imageMessage?.caption ||
-                    newMessage.videoMessage?.caption ||
-                    newMessage.documentMessage?.caption ||
-                    "";
-                const dedupeKey = `${originalId}|${editedText}`;
+                const editedText = newMessage.conversation || newMessage.extendedTextMessage?.text
+                    || newMessage.imageMessage?.caption || newMessage.videoMessage?.caption
+                    || newMessage.documentMessage?.caption || "";
+                const dedupeKey = `${normalizeEditJid(chatJid)}|${originalId}|${editedText}`;
                 const now = Date.now();
                 for (const [k, t] of handledEdits) if (now - t > 120000) handledEdits.delete(k);
                 if (handledEdits.has(dedupeKey)) return;
                 handledEdits.set(dedupeKey, now);
 
-                // Keep the stored copy current so a second edit shows the previous version.
-                const stored = (Mayel.chats[chatJid] || []).find((m) => m.key.id === originalId);
+                // Match the original by message ID first; WhatsApp may expose
+                // the same chat as a PN JID on one event and a LID on another.
+                let storedChat = chatJid;
+                let stored = (Mayel.chats[chatJid] || []).find((m) => m.key?.id === originalId);
+                if (!stored) {
+                    const target = normalizeEditJid(chatJid);
+                    for (const [jid, messages] of Object.entries(Mayel.chats || {})) {
+                        const jidMatches = normalizeEditJid(jid) === target;
+                        const candidate = (messages || []).find((m) => m.key?.id === originalId);
+                        if (candidate && (jidMatches || !stored)) {
+                            stored = candidate;
+                            storedChat = jid;
+                            if (jidMatches) break;
+                        }
+                    }
+                }
                 const oldMessage = stored?.message;
                 if (stored) stored.message = newMessage;
 
-                const isGroup = chatJid.endsWith("@g.us");
+                const isGroup = String(chatJid).endsWith("@g.us");
                 const groupOverride = isGroup
                     ? String(getGroupSetting(chatJid, "ANTIEDIT", "") || "").toLowerCase()
                     : "";
@@ -770,21 +803,26 @@ async function startPrince() {
                 else if (groupOverride === "off") shouldExecute = false;
                 else {
                     const mode = String(getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")).toLowerCase();
-                    if (mode === "all") shouldExecute = true;
+                    if (mode === "all" || mode === "on") shouldExecute = true;
                     else if (mode === "chat" && !isGroup) shouldExecute = true;
                     else if (mode === "group" && isGroup) shouldExecute = true;
                 }
-                console.log(`[ANTIEDIT] detected chat=${chatJid} id=${originalId} mode=${groupOverride || getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} enabled=${shouldExecute} destination=${antiEditOwnerJid}`);
+                console.log(`[ANTIEDIT] detected chat=${chatJid} id=${originalId} cached=${Boolean(stored)} mode=${groupOverride || getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} enabled=${shouldExecute} destinationConfigured=${Boolean(antiEditOwnerJid)}`);
                 if (!shouldExecute) return;
-                if (sender === botJid || sender === botOwnerJid) return;
-
+                if (!antiEditOwnerJid) {
+                    console.error("[ANTIEDIT] OWNER_NUMBER is not configured; notification cannot be delivered.");
+                    return;
+                }
                 let groupName = "";
                 if (isGroup) {
-                    try {
-                        groupName = (await Prince.groupMetadata(chatJid)).subject;
-                    } catch (e) {}
+                    try { groupName = (await Prince.groupMetadata(chatJid)).subject; } catch (e) {}
                 }
-                await PrinceAntiEdit(Prince, { chatJid, groupName, sender, oldMessage, newMessage, botOwnerJid: antiEditOwnerJid });
+                await PrinceAntiEdit(Prince, {
+                    chatJid, groupName,
+                    sender: sender || stored?.originalSender || chatJid,
+                    oldMessage, newMessage, botOwnerJid: antiEditOwnerJid,
+                });
+                console.log(`[ANTIEDIT] owner notification sent originalId=${originalId}`);
             } catch (error) {
                 logger.error("Anti-edit system error:", error);
             }
@@ -801,7 +839,7 @@ async function startPrince() {
                 if (!key?.remoteJid) continue;
                 if (key.remoteJid === "status@broadcast") continue;
                 const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
-                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message, key);
+                const editInfo = isDeleteProtocol ? null : getEditInfo(ms, key);
                 // A group admin deletion can arrive as fromMe on some
                 // multi-device sessions. Process delete protocols first;
                 // ordinary messages sent by the bot are still ignored below.
@@ -818,11 +856,12 @@ async function startPrince() {
                     return;
 
                 if (editInfo) {
+                    console.log(`[ANTIEDIT] upsert event received chat=${key.remoteJid} id=${editInfo.originalId} merged=${Boolean(ms.update || ms.message?.editedMessage)}`);
                     await processEdit({
-                        chatJid: key.remoteJid,
+                        chatJid: editInfo.chatJid || key.remoteJid,
                         originalId: editInfo.originalId,
                         newMessage: editInfo.newMessage,
-                        sender,
+                        sender: editInfo.key?.senderPn || editInfo.key?.participantPn || editInfo.key?.participant || sender,
                     });
                     continue;
                 }
@@ -912,11 +951,20 @@ async function startPrince() {
 
         // Edits can also arrive as message updates; processEdit ignores duplicates.
         Prince.ev.on("messages.update", async (updates) => {
-            for (const u of updates || []) {
+            const batch = Array.isArray(updates) ? updates : (updates ? [updates] : []);
+            for (const u of batch) {
                 try {
                     const edit = getEditUpdateInfo(u);
-                    if (!edit) continue;
-                    const key = u?.update?.message?.protocolMessage?.key || u?.key;
+                    if (!edit) {
+                        // Safe diagnostic: deliberately log only routing metadata, never message text.
+                        const updateMessage = u?.update?.message || u?.message;
+                        if (updateMessage?.editedMessage || updateMessage?.protocolMessage) {
+                            console.log(`[ANTIEDIT] update candidate ignored id=${u?.key?.id || "unknown"} chat=${u?.key?.remoteJid || "unknown"}`);
+                        }
+                        continue;
+                    }
+                    const key = edit.key || u?.key || {};
+                    console.log(`[ANTIEDIT] update event received chat=${edit.chatJid || "unknown"} id=${edit.originalId}`);
                     await processEdit({
                         chatJid: edit.chatJid,
                         originalId: edit.originalId,
