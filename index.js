@@ -85,8 +85,11 @@ function getEditUpdateInfo(update) {
         || message?.editedMessage
         || protocol?.editedMessage?.message
         || protocol?.editedMessage;
-    const isEdit = protocol && (protocol.type === 14 || protocol.type === "14" || protocol.type === "MESSAGE_EDIT");
-    if (!edited || !isEdit) return null;
+    // Prince-baileys normalizes MESSAGE_EDIT into messages.update as
+    // update.message.editedMessage.message, without retaining protocolMessage.
+    const normalizedEdit = !!message?.editedMessage;
+    const protocolEdit = protocol && (protocol.type === 14 || protocol.type === "14" || protocol.type === "MESSAGE_EDIT");
+    if (!edited || (!normalizedEdit && !protocolEdit)) return null;
     const key = protocol?.key || update?.key;
     if (!key?.id || !key?.remoteJid) return null;
     return { originalId: key.id, chatJid: key.remoteJid, newMessage: edited };
@@ -787,10 +790,11 @@ async function startPrince() {
                 if (!key?.remoteJid) return;
                 if (key.remoteJid === "status@broadcast") return;
                 const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
+                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message);
                 // A group admin deletion can arrive as fromMe on some
                 // multi-device sessions. Process delete protocols first;
                 // ordinary messages sent by the bot are still ignored below.
-                if (key.fromMe && !isDeleteProtocol) return;
+                if (key.fromMe && !isDeleteProtocol && !editInfo) return;
 
                 const sender =
                     key.senderPn ||
@@ -799,10 +803,9 @@ async function startPrince() {
                     key.remoteJid;
                 const senderPushName = key.pushName || ms.pushName;
 
-                if (!isDeleteProtocol && (sender === botJid || sender === botOwnerJid || key.fromMe))
+                if (!isDeleteProtocol && !editInfo && (sender === botJid || sender === botOwnerJid || key.fromMe))
                     return;
 
-                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message);
                 if (editInfo) {
                     await processEdit({
                         chatJid: key.remoteJid,
@@ -902,7 +905,6 @@ async function startPrince() {
                     const edit = getEditUpdateInfo(u);
                     if (!edit) continue;
                     const key = u?.update?.message?.protocolMessage?.key || u?.key;
-                    if (key?.fromMe) continue;
                     await processEdit({
                         chatJid: edit.chatJid,
                         originalId: edit.originalId,

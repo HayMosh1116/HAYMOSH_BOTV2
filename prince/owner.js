@@ -423,6 +423,9 @@ gmd({
   const currentMode = String(getSetting("ANTIEDIT", config.ANTIEDIT || "off")).toLowerCase();
   const input = (q || "").trim().toLowerCase();
   const validModes = ["chat", "group", "all", "off"];
+  // Accept the intuitive global alias too; internally keep the persisted
+  // value as "all" so runtime checks remain backward-compatible.
+  const normalizedInput = input === "on" && !from.endsWith("@g.us") ? "all" : input;
 
   // In a group: ".antiedit on" / ".antiedit off" applies to that group only,
   // ".antiedit default" goes back to the global mode.
@@ -448,10 +451,10 @@ gmd({
     );
   }
 
-  if (input === currentMode) return reply(`⚠️ Antiedit is already set to *${input}*`);
-  setSetting("ANTIEDIT", input);
+  if (normalizedInput === currentMode) return reply(`⚠️ Antiedit is already set to *${normalizedInput}*`);
+  setSetting("ANTIEDIT", normalizedInput);
   await react("✅");
-  await reply(`✅ *Antiedit set to:* ${input.toUpperCase()}`);
+  await reply(`✅ *Antiedit set to:* ${normalizedInput.toUpperCase()}`);
 });
 
 gmd({

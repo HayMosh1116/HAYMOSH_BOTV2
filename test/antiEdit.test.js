@@ -56,3 +56,23 @@ test("accepts a direct editedMessage wrapper", () => {
     });
     assert.equal(result.newMessage, editedText);
 });
+
+test("extracts the exact Prince-baileys messages.update payload", () => {
+    const result = getEditUpdateInfo({
+        key: {
+            id: "ORIGINAL-4",
+            remoteJid: "123@g.us",
+            participant: "456@s.whatsapp.net",
+        },
+        update: {
+            message: {
+                editedMessage: {
+                    message: editedText,
+                },
+            },
+        },
+    });
+    assert.equal(result.originalId, "ORIGINAL-4");
+    assert.equal(result.chatJid, "123@g.us");
+    assert.equal(result.newMessage, editedText);
+});
