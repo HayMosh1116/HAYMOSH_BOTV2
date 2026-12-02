@@ -731,6 +731,9 @@ async function startPrince() {
         let Mayel = { chats: {} };
         const botJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
         const botOwnerJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
+        const antiEditOwnerJid = String(ownerNumber || "").replace(/\D/g, "")
+            ? `${String(ownerNumber).replace(/\D/g, "")}@s.whatsapp.net`
+            : botJid;
 
         // ---- anti-edit ----
         // When someone edits a message, send the owner the text before and after.
@@ -771,6 +774,7 @@ async function startPrince() {
                     else if (mode === "chat" && !isGroup) shouldExecute = true;
                     else if (mode === "group" && isGroup) shouldExecute = true;
                 }
+                console.log(`[ANTIEDIT] detected chat=${chatJid} id=${originalId} mode=${groupOverride || getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} enabled=${shouldExecute} destination=${antiEditOwnerJid}`);
                 if (!shouldExecute) return;
                 if (sender === botJid || sender === botOwnerJid) return;
 
@@ -780,7 +784,7 @@ async function startPrince() {
                         groupName = (await Prince.groupMetadata(chatJid)).subject;
                     } catch (e) {}
                 }
-                await PrinceAntiEdit(Prince, { chatJid, groupName, sender, oldMessage, newMessage, botOwnerJid });
+                await PrinceAntiEdit(Prince, { chatJid, groupName, sender, oldMessage, newMessage, botOwnerJid: antiEditOwnerJid });
             } catch (error) {
                 logger.error("Anti-edit system error:", error);
             }
