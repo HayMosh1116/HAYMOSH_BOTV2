@@ -130,3 +130,19 @@ test("sends a before/after anti-edit notification to the configured owner", asyn
     assert.match(sent[0].payload.text, /before edit/);
     assert.match(sent[0].payload.text, /after edit/);
 });
+
+
+test("detects an edit protocol merged into an existing upsert message", () => {
+    const result = getEditInfo({
+        key: { id: "ORIGINAL-MERGED-PROTOCOL", remoteJid: "123@s.whatsapp.net" },
+        message: {
+            protocolMessage: {
+                type: 14,
+                key: { id: "ORIGINAL-MERGED-PROTOCOL", remoteJid: "123@s.whatsapp.net" },
+                editedMessage: { message: editedText },
+            },
+        },
+    }, { id: "ORIGINAL-MERGED-PROTOCOL", remoteJid: "123@s.whatsapp.net" });
+    assert.equal(result.originalId, "ORIGINAL-MERGED-PROTOCOL");
+    assert.equal(result.newMessage.conversation, "edited text");
+});
