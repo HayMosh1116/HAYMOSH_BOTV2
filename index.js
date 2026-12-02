@@ -67,12 +67,29 @@ const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
 function getEditInfo(message) {
-    const direct = message?.protocolMessage;
-    const wrapped = message?.editedMessage?.message?.protocolMessage;
-    const isEdit = (pm) => pm && (pm.type === 14 || pm.type === "MESSAGE_EDIT");
-    const pm = isEdit(direct) ? direct : isEdit(wrapped) ? wrapped : null;
+    const candidates = [
+        message?.protocolMessage,
+        message?.editedMessage?.message?.protocolMessage,
+        message?.editedMessage?.protocolMessage,
+    ];
+    const isEdit = (pm) => pm && (pm.type === 14 || pm.type === "14" || pm.type === "MESSAGE_EDIT");
+    const pm = candidates.find(isEdit);
     if (!pm?.key?.id || !pm.editedMessage) return null;
-    return { originalId: pm.key.id, newMessage: pm.editedMessage };
+    return { originalId: pm.key.id, newMessage: pm.editedMessage.message || pm.editedMessage };
+}
+
+function getEditUpdateInfo(update) {
+    const message = update?.update?.message || update?.message;
+    const protocol = message?.protocolMessage;
+    const edited = message?.editedMessage?.message
+        || message?.editedMessage
+        || protocol?.editedMessage?.message
+        || protocol?.editedMessage;
+    const isEdit = protocol && (protocol.type === 14 || protocol.type === "14" || protocol.type === "MESSAGE_EDIT");
+    if (!edited || !isEdit) return null;
+    const key = protocol?.key || update?.key;
+    if (!key?.id || !key?.remoteJid) return null;
+    return { originalId: key.id, chatJid: key.remoteJid, newMessage: edited };
 }
 
 const {
@@ -882,15 +899,14 @@ async function startPrince() {
         Prince.ev.on("messages.update", async (updates) => {
             for (const u of updates || []) {
                 try {
-                    const key = u?.key;
-                    const edited =
-                        u?.update?.message?.editedMessage?.message ||
-                        u?.update?.message?.protocolMessage?.editedMessage;
-                    if (!key?.id || !key.remoteJid || key.fromMe || !edited) continue;
+                    const edit = getEditUpdateInfo(u);
+                    if (!edit) continue;
+                    const key = u?.update?.message?.protocolMessage?.key || u?.key;
+                    if (key?.fromMe) continue;
                     await processEdit({
-                        chatJid: key.remoteJid,
-                        originalId: key.id,
-                        newMessage: edited,
+                        chatJid: edit.chatJid,
+                        originalId: edit.originalId,
+                        newMessage: edit.newMessage,
                         sender: key.senderPn || key.participantPn || key.participant || key.remoteJid,
                     });
                 } catch (e) {
