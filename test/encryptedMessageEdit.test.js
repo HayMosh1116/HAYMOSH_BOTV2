@@ -7,6 +7,7 @@ const path = require("node:path");
 
 const packageRoot = path.dirname(path.dirname(require.resolve("prince-baileys")));
 const { proto } = require(path.join(packageRoot, "WAProto"));
+const { globalLidMapping } = require(path.join(packageRoot, "lib", "Utils", "lid-mapping"));
 const {
   decryptMessageEdit,
   processEncryptedMessageEdit
@@ -106,4 +107,52 @@ test("gracefully skips an encrypted edit when the original secret is unavailable
     meId: "2348999999999@s.whatsapp.net"
   });
   assert.equal(result, undefined);
+});
+
+
+test("uses the pinned fork's PN/LID mapping for scoped original-message lookup", async () => {
+  const secret = Buffer.alloc(32, 7);
+  const lid = "123456789012345@lid";
+  const pn = "2348012345678@s.whatsapp.net";
+  const originalId = "ORIGINAL-EDIT-LID";
+  globalLidMapping.set(lid, pn);
+  try {
+    const protocolMessage = {
+      type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+      key: { id: originalId },
+      editedMessage: { conversation: "LID addressed edit" },
+      timestampMs: 1800000000000
+    };
+    const envelope = {
+      ...encryptEdit(protocolMessage, secret, originalId, lid, lid),
+      secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT,
+      targetMessageKey: { id: originalId, remoteJid: lid, fromMe: false }
+    };
+    const lookedUp = [];
+    const update = await processEncryptedMessageEdit({
+      message: {
+        key: {
+          id: "EDIT-ENVELOPE-LID",
+          remoteJid: lid,
+          senderLid: lid,
+          senderPn: pn,
+          fromMe: false
+        },
+        messageTimestamp: 1800000000
+      },
+      envelope,
+      getMessage: async (key) => {
+        lookedUp.push(key.remoteJid);
+        return key.remoteJid === pn
+          ? { messageContextInfo: { messageSecret: secret } }
+          : undefined;
+      },
+      meId: "2348999999999@s.whatsapp.net"
+    });
+    assert.ok(lookedUp.includes(pn));
+    assert.equal(update.key.remoteJid, pn);
+    assert.equal(update.update.message.editedMessage.message.conversation, "LID addressed edit");
+  } finally {
+    globalLidMapping.clear();
+  }
 });
