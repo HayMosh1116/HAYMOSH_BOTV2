@@ -490,6 +490,13 @@ function teardownSocket(sock) {
 async function startPrince() {
     if (isShuttingDown || startInProgress) return;
     startInProgress = true;
+    // On a cold boot (including a fresh QR repair), WhatsApp may deliver recent
+    // messages as offline `append` events. Give only recent, non-self messages
+    // a short catch-up window; older history remains excluded by the dispatcher.
+    if (!reconnectAppendWindow) {
+        const startupNow = Date.now();
+        reconnectAppendWindow = { sinceMs: startupNow - 2 * 60 * 1000, untilMs: startupNow + 2 * 60 * 1000 };
+    }
     try {
         // Never run two sockets on one session: an orphaned old socket can stay
         // connected (bot looks online) while its handlers ignore every message.
