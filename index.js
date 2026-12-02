@@ -861,7 +861,7 @@ async function startPrince() {
                         chatJid: editInfo.chatJid || key.remoteJid,
                         originalId: editInfo.originalId,
                         newMessage: editInfo.newMessage,
-                        sender: editInfo.key?.senderPn || editInfo.key?.participantPn || editInfo.key?.participant || sender,
+                        sender: sender || editInfo.key?.senderPn || editInfo.key?.participantPn || editInfo.key?.participant,
                     });
                     continue;
                 }
@@ -963,7 +963,7 @@ async function startPrince() {
                         }
                         continue;
                     }
-                    const key = edit.key || u?.key || {};
+                    const key = u?.key || edit.key || {};
                     console.log(`[ANTIEDIT] update event received chat=${edit.chatJid || "unknown"} id=${edit.originalId}`);
                     await processEdit({
                         chatJid: edit.chatJid,
