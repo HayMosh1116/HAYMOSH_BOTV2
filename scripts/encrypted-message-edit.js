@@ -74,12 +74,37 @@ async function processEncryptedMessageEdit({ message, envelope, getMessage, meId
   // The sender of an edit is also the author of the original message.
   // Keep the lookup scoped to the current chat and direction; getMessage must
   // return the original message with messageContextInfo.messageSecret intact.
-  const originalKey = { ...message.key, id: targetKey.id };
+  const remoteJids = expandJids([message.key.remoteJid]);
+  const participantJids = message.key.participant
+    ? expandJids([message.key.participant])
+    : [undefined];
+  if (!remoteJids.length) remoteJids.push(message.key.remoteJid);
+  if (!participantJids.length) participantJids.push(message.key.participant);
+
   let original;
-  try {
-    original = await getMessage(originalKey);
-  } catch (err) {
-    logger?.warn?.({ err }, "could not retrieve original message for encrypted edit");
+  let originalKey;
+  for (const remoteJid of remoteJids) {
+    for (const participant of participantJids) {
+      const candidateKey = {
+        ...message.key,
+        id: targetKey.id,
+        remoteJid,
+        ...(participant ? { participant } : {})
+      };
+      try {
+        original = await getMessage(candidateKey);
+      } catch (err) {
+        logger?.debug?.({ err }, "original-message lookup candidate failed");
+      }
+      if (original) {
+        originalKey = candidateKey;
+        break;
+      }
+    }
+    if (original) break;
+  }
+  if (!original || !originalKey) {
+    logger?.debug?.({ targetId: targetKey.id }, "original message not found for encrypted edit");
     return undefined;
   }
 
