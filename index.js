@@ -781,14 +781,14 @@ async function startPrince() {
         // ---- end anti-edit ----
 
         Prince.ev.on("messages.upsert", async ({ messages }) => {
-            try {
-                const ms = messages[0];
+            for (const ms of messages || []) {
+              try {
                 // console.log(ms); ///////////////////////////////////
-                if (!ms?.message) return;
+                if (!ms?.message) continue;
 
                 const { key } = ms;
-                if (!key?.remoteJid) return;
-                if (key.remoteJid === "status@broadcast") return;
+                if (!key?.remoteJid) continue;
+                if (key.remoteJid === "status@broadcast") continue;
                 const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
                 const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message);
                 // A group admin deletion can arrive as fromMe on some
@@ -813,7 +813,7 @@ async function startPrince() {
                         newMessage: editInfo.newMessage,
                         sender,
                     });
-                    return;
+                    continue;
                 }
 
                 if (!isDeleteProtocol) {
@@ -839,7 +839,7 @@ async function startPrince() {
                     const deletedMsg = (Mayel.chats[chatJid] || []).find(
                         (m) => m.key.id === deletedId,
                     );
-                    if (!deletedMsg?.message) return;
+                    if (!deletedMsg?.message) continue;
 
                     const deleter =
                         key.participantPn ||
@@ -848,7 +848,7 @@ async function startPrince() {
                         key.remoteJid;
                     const deleterPushName = key.pushName || ms.pushName;
 
-                    if (deleter === botJid || deleter === botOwnerJid) return;
+                    if (deleter === botJid || deleter === botOwnerJid) continue;
 
                     const isGroup = chatJid.endsWith("@g.us");
                     // Per-group override (.antidelete on/off inside a group)
@@ -893,8 +893,9 @@ async function startPrince() {
                         (m) => m.key.id !== deletedId,
                     );
                 }
-            } catch (error) {
-                logger.error("Anti-delete system error:", error);
+              } catch (error) {
+                logger.error("Anti-delete/edit system error:", error);
+              }
             }
         });
 

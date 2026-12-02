@@ -442,7 +442,7 @@ gmd({
     return reply(`✅ *Antiedit ${input.toUpperCase()}* for this group.`);
   }
 
-  if (!validModes.includes(input)) {
+  if (!validModes.includes(normalizedInput)) {
     return reply(
       `*ANTIEDIT SETTINGS*\n\n📊 Current Mode: *${currentMode.toUpperCase()}*\n\n` +
       `Use:\n*.antiedit chat* - private chats only\n*.antiedit group* - groups only\n` +
