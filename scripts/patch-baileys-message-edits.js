@@ -45,11 +45,12 @@ function patch() {
     );
     processSource = replaceExactlyOnce(
       processSource,
-      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }) =>',
+      'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }) => {',
       'const processMessage = async (message, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options, getMessage }) => {',
       "processMessage options"
     );
     processSource = replaceExactlyOnce(
+      processSource,
       '    const protocolMsg = content === null || content === void 0 ? void 0 : content.protocolMessage;\n    if (protocolMsg) {',
       '    const protocolMsg = content === null || content === void 0 ? void 0 : content.protocolMessage;\n    if ((0, encrypted_edit_1.isEncryptedMessageEdit)(content)) {\n        try {\n            const update = await (0, encrypted_edit_1.processEncryptedMessageEdit)({ message, envelope: content.secretEncryptedMessage, getMessage, meId, meLid: creds.me?.lid, logger });\n            if (update) ev.emit("messages.update", [update]);\n        }\n        catch (err) {\n            logger?.warn?.({ err }, "encrypted message edit processing failed");\n        }\n    }\n    if (protocolMsg) {',
       "encrypted edit dispatch"
