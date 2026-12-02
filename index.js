@@ -829,8 +829,9 @@ async function startPrince() {
         };
         // ---- end anti-edit ----
 
-        Prince.ev.on("messages.upsert", async ({ messages }) => {
-            for (const ms of messages || []) {
+        Prince.ev.on("messages.upsert", async ({ messages = [] } = {}) => {
+            console.log(`[ANTIEDIT] messages.upsert received count=${messages.length}`);
+            for (const ms of messages) {
               try {
                 // console.log(ms); ///////////////////////////////////
                 if (!ms?.message) continue;
@@ -952,6 +953,7 @@ async function startPrince() {
         // Edits can also arrive as message updates; processEdit ignores duplicates.
         Prince.ev.on("messages.update", async (updates) => {
             const batch = Array.isArray(updates) ? updates : (updates ? [updates] : []);
+            console.log(`[ANTIEDIT] messages.update received count=${batch.length}`);
             for (const u of batch) {
                 try {
                     const edit = getEditUpdateInfo(u);
