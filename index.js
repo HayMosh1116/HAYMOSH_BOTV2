@@ -66,7 +66,14 @@ const {
 const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
-function getEditInfo(message) {
+function getEditInfo(message, fallbackKey) {
+    // The event buffer can merge a messages.update into the original
+    // messages.upsert. In that case the protocol envelope is gone and the
+    // edit is exposed directly as message.editedMessage.
+    const mergedEdited = message?.editedMessage?.message || message?.editedMessage;
+    if (mergedEdited && fallbackKey?.id) {
+        return { originalId: fallbackKey.id, newMessage: mergedEdited };
+    }
     const candidates = [
         message?.protocolMessage,
         message?.editedMessage?.message?.protocolMessage,
@@ -790,7 +797,7 @@ async function startPrince() {
                 if (!key?.remoteJid) continue;
                 if (key.remoteJid === "status@broadcast") continue;
                 const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
-                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message);
+                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message, key);
                 // A group admin deletion can arrive as fromMe on some
                 // multi-device sessions. Process delete protocols first;
                 // ordinary messages sent by the bot are still ignored below.

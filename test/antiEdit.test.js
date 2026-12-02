@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(require.resolve("../index"), "utf8");
-const start = source.indexOf("function getEditInfo(message) {");
+const start = source.indexOf("function getEditInfo(message, fallbackKey) {");
 const end = source.indexOf("\nconst {", start);
 const { getEditInfo, getEditUpdateInfo } = vm.runInNewContext(
     `${source.slice(start, end)}\n({ getEditInfo, getEditUpdateInfo });`,
@@ -22,6 +22,15 @@ test("extracts protocol edits from the normal upsert shape", () => {
     });
     assert.equal(result.originalId, "ORIGINAL-1");
     assert.equal(result.newMessage.conversation, "edited text");
+});
+
+test("extracts edits merged into messages.upsert by the event buffer", () => {
+    const result = getEditInfo(
+        { editedMessage: { message: editedText } },
+        { id: "ORIGINAL-MERGED", remoteJid: "123@s.whatsapp.net" },
+    );
+    assert.equal(result.originalId, "ORIGINAL-MERGED");
+    assert.equal(result.newMessage, editedText);
 });
 
 test("extracts messages.update edits using the protocol key", () => {
