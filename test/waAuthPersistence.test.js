@@ -26,6 +26,15 @@ function fakeCollection(seed = null, failWrite = false) {
       doc = { ...doc, ...structuredClone(update.$set), ...structuredClone(update.$setOnInsert || {}), _id: filter._id, revision: nextRevision };
       return structuredClone(doc);
     },
+    async updateOne(filter, update, opts = {}) {
+      if (!doc) {
+        if (!opts.upsert) return { matchedCount: 0 };
+        doc = { _id: filter._id };
+      }
+      doc = { ...doc, ...structuredClone(update.$set || {}) };
+      for (const k of Object.keys(update.$unset || {})) delete doc[k];
+      return { matchedCount: 1 };
+    },
     get doc() { return doc && structuredClone(doc); },
   };
 }
@@ -152,5 +161,41 @@ test('compare-and-swap fences a stale worker instead of overwriting a newer revi
   } finally {
     fs.rmSync(firstDir, { recursive: true, force: true });
     fs.rmSync(secondDir, { recursive: true, force: true });
+  }
+});
+
+test('reset clears local and database login once per token, then allows a fresh pairing', async () => {
+  const directory = tempDir();
+  const collection = fakeCollection();
+  try {
+    await putCredentials(directory, { registered: true, old: 'login' });
+    const first = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+    await first.initialize();
+    assert.ok(collection.doc.payload.ciphertext);
+
+    const again = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+    assert.equal(await again.reset('fresh-1'), true);
+    assert.equal(fs.existsSync(path.join(directory, 'creds.json')), false);
+    assert.equal(collection.doc.payload, undefined);
+    assert.equal(collection.doc.revision, 0);
+    assert.equal(collection.doc.resetToken, 'fresh-1');
+
+    const result = await again.initialize();
+    assert.equal(result.mode, 'empty');
+    await putCredentials(directory, { registered: true, fresh: 'login' });
+    assert.equal(await again.persist(), true);
+    assert.ok(collection.doc.payload.ciphertext);
+
+    // Same token on the next boot must NOT wipe the newly paired login.
+    const nextBoot = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+    assert.equal(await nextBoot.reset('fresh-1'), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'creds.json'))).fresh, 'login');
+    assert.ok(collection.doc.payload.ciphertext);
+
+    // A different token wipes again.
+    assert.equal(await nextBoot.reset('fresh-2'), true);
+    assert.equal(collection.doc.payload, undefined);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
