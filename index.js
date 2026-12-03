@@ -71,9 +71,10 @@ if (typeof PrinceAntiEdit !== "function" || typeof PrinceAutoReply !== "function
 // Picks which incoming messages the bot should handle.
 //  - "notify" is the normal live delivery.
 //  - "append" is normally history. Right after a (re)connect or a fresh pairing WhatsApp can
-//    also label live messages "append", so a message sent in the last 45 seconds by someone
-//    else is accepted as live too. Older history stays excluded, and dedupe prevents repeats.
-function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now()) {
+//    also label live messages "append", so a message sent in the last 45 seconds is accepted
+//    as live too (the bot's own replies are excluded). Older history stays excluded, and dedupe prevents repeats.
+const ownSentIds = new Map(); // ids of messages this bot sent itself -> time
+function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now(), isOwnSent = (id) => ownSentIds.has(id)) {
     if (type === "notify") return deduper.filterNotify(messages, type, now);
     if (type !== "append") return [];
     const reconnect = deduper.filterReconnectAppend(messages, reconnectWindow, now);
@@ -84,7 +85,13 @@ function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = 
         const at = sec * 1000;
         return at > 0 && now - at <= 45000 && at - now <= 30000;
     };
-    const fresh = (messages || []).filter((m) => !already.has(m) && m?.message && !m.key?.fromMe && isFresh(m));
+    const isText = (m) => Boolean(m?.message?.conversation || m?.message?.extendedTextMessage?.text);
+    const fresh = (messages || []).filter((m) => {
+        if (already.has(m) || !m?.message || !isFresh(m)) return false;
+        if (!m.key?.fromMe) return true;
+        // From the owner's own account: only a text typed by the owner, never one the bot sent.
+        return isText(m) && !isOwnSent(m.key.id);
+    });
     return [...reconnect, ...deduper.filterNotify(fresh, "notify", now)];
 }
 
@@ -595,7 +602,12 @@ async function startPrince() {
                 Prince,
                 store,
             });
-            const sent = await rawSendMessage(remoteJid, normalizedContent, options);
+            // Choose the message id ourselves and remember it BEFORE sending, so the bot can
+            // tell its own replies from commands typed by the owner on the same account.
+            const messageId = options?.messageId || ("3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase());
+            ownSentIds.set(messageId, Date.now());
+            if (ownSentIds.size > 2000) ownSentIds.delete(ownSentIds.keys().next().value);
+            const sent = await rawSendMessage(remoteJid, normalizedContent, { ...(options || {}), messageId });
             // Keep every outgoing message so WhatsApp retry requests can be
             // answered (prevents "Waiting for this message" in DMs/self-chat).
             try { if (sent?.key?.id && sent.message && store) store.saveMessage(sent.key.remoteJid || remoteJid, sent); } catch (_) {}
@@ -1992,7 +2004,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r8 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 pairingQrValue = null;
                 pairingCodeValue = null;
                 pairingCodeViewers.clear();
@@ -2448,6 +2460,19 @@ setTimeout(async () => {
         return;
     }
     try {
+        // RESET_WA_SESSION=<any text>: one-time clean slate. Clears the saved WhatsApp login
+        // (local files and the database copy) so the bot can be paired again. It runs once
+        // per value, so it is safe to leave the variable in place; use a new value to repeat.
+        if (String(process.env.RESET_WA_SESSION || "").trim()) {
+            try {
+                const done = await waAuthPersistence.reset(process.env.RESET_WA_SESSION);
+                console.log(done
+                    ? "[WA-AUTH] RESET_WA_SESSION applied: the saved WhatsApp login was cleared. Pair the bot again now."
+                    : "[WA-AUTH] RESET_WA_SESSION was already applied for this value; the saved login was kept.");
+            } catch (error) {
+                console.error("[WA-AUTH] RESET_WA_SESSION failed:", error?.message || error);
+            }
+        }
         await waAuthPersistence.initialize();
     } catch (error) {
         const localCredsExist = await require("fs/promises").access(require("path").join(sessionDir, "creds.json")).then(() => true, () => false);
