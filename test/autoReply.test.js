@@ -72,6 +72,29 @@ const message = (id, jid, body, extra = {}) => ({
     assert.equal(bot.sent[0].content.text, "Away");
 });
 
+test("auto-reply never answers group messages or group calls", async () => {
+    const bot = createBot({ AUTO_REPLY: "on", AUTO_REPLY_MESSAGE: "Away" });
+    await bot.Prince.ev.emit("messages.upsert", {
+        type: "notify",
+        messages: [message("group-message", "123@g.us", "hello")],
+    });
+    await bot.Prince.ev.emit("call", [
+        { id: "group-call", status: "offer", from: "123@g.us" },
+    ]);
+    assert.equal(bot.sent.length, 0);
+});
+
+test("auto-reply answers a direct DM call but not a group-originated call", async () => {
+    const bot = createBot({ AUTO_REPLY: "on", AUTO_REPLY_MESSAGE: "Away" });
+    await bot.Prince.ev.emit("call", [
+        { id: "dm-call", status: "offer", from: "707@s.whatsapp.net" },
+        { id: "group-call", status: "offer", from: "456@g.us" },
+    ]);
+    assert.equal(bot.sent.length, 1);
+    assert.equal(bot.sent[0].jid, "707@s.whatsapp.net");
+    assert.equal(bot.sent[0].content.text, "Away");
+});
+
 test("auto-reply processes a batch once and suppresses duplicate events and cooldown spam", async () => {
     const bot = createBot({ AUTO_REPLY: "true", AUTO_REPLY_COOLDOWN_HOURS: "6" });
     const first = message("same-id", "303@s.whatsapp.net", "hello");

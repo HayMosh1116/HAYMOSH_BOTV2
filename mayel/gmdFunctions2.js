@@ -316,6 +316,40 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
         }
     };
 
+    const sendAutoReply = async (jid, quoted, dedupeId) => {
+        // Auto-reply is deliberately DM-only. Never reply to group members,
+        // even when a group event or group-originated call contains a caller.
+        if (!isPrivateChat(jid)) return false;
+        if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return false;
+        if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) return false;
+
+        const now = Date.now();
+        prune(now);
+        if (dedupeId && autoReplyHandledMessages.has(dedupeId)) return false;
+        if (dedupeId) autoReplyHandledMessages.set(dedupeId, now);
+
+        const stored = await autoReplyStore.getUser(jid);
+        const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
+        const storedLastReply = stored?.lastRepliedAt ? new Date(stored.lastRepliedAt).getTime() : 0;
+        const lastReplyAt = Math.max(autoReplyLastReply.get(jid) || 0, storedLastReply || 0);
+        if (now - lastReplyAt < hours * 3600000 || autoReplyInFlight.has(jid)) return false;
+
+        const custom = String(stored?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+        const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+        autoReplyInFlight.add(jid);
+        try {
+            await Prince.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
+            const sentAt = Date.now();
+            autoReplyLastReply.set(jid, sentAt);
+            autoReplyStore.markReplied(jid, sentAt).catch((error) => {
+                console.warn(`[AUTO-REPLY] Cooldown persistence failed: ${error.message}`);
+            });
+            return true;
+        } finally {
+            autoReplyInFlight.delete(jid);
+        }
+    };
+
     Prince.ev.on("messages.upsert", async ({ messages = [], type }) => {
         if (type !== "notify") return;
         for (const m of messages) {
@@ -324,43 +358,29 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                 const jid = m.key?.remoteJid;
                 if (!isPrivateChat(jid)) continue;
 
-                if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) continue;
-                // The AI chatbot already answers private messages; do not double reply.
-                if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) continue;
-
                 const content = m.message;
                 if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) continue;
                 const body = mediaCache.getText(content).trim();
                 const prefix = String((getPrefix && getPrefix()) || "");
                 if (prefix && body.startsWith(prefix)) continue; // a command, not a chat
-
-                const now = Date.now();
                 const messageId = m.key?.id;
-                prune(now);
-                if (messageId && autoReplyHandledMessages.has(messageId)) continue;
-                if (messageId) autoReplyHandledMessages.set(messageId, now);
-
-                const stored = await autoReplyStore.getUser(jid);
-                const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
-                const storedLastReply = stored?.lastRepliedAt ? new Date(stored.lastRepliedAt).getTime() : 0;
-                const lastReplyAt = Math.max(autoReplyLastReply.get(jid) || 0, storedLastReply || 0);
-                if (now - lastReplyAt < hours * 3600000 || autoReplyInFlight.has(jid)) continue;
-
-                const custom = String(stored?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-                const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
-                autoReplyInFlight.add(jid);
-                try {
-                    await Prince.sendMessage(jid, { text }, { quoted: m });
-                    const sentAt = Date.now();
-                    autoReplyLastReply.set(jid, sentAt);
-                    autoReplyStore.markReplied(jid, sentAt).catch((error) => {
-                        console.warn(`[AUTO-REPLY] Cooldown persistence failed: ${error.message}`);
-                    });
-                } finally {
-                    autoReplyInFlight.delete(jid);
-                }
+                await sendAutoReply(jid, m, messageId);
             } catch (e) {
                 console.error("Auto-reply error:", e.message);
+            }
+        }
+    });
+
+    Prince.ev.on("call", async (calls = []) => {
+        for (const call of calls || []) {
+            try {
+                if (call?.status !== "offer") continue;
+                const jid = call.from || call.chatId || call.remoteJid;
+                // A call from a group must never trigger an auto-reply.
+                if (!isPrivateChat(jid)) continue;
+                await sendAutoReply(jid, null, `call:${call.id || `${jid}:${call.timestamp || Date.now()}`}`);
+            } catch (e) {
+                console.error("Auto-reply call error:", e.message);
             }
         }
     });
