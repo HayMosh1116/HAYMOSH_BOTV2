@@ -39,32 +39,13 @@ async function readSnapshot(directory) {
   const entries = {};
   let total = 0;
   async function walk(current, prefix = '') {
-    let children;
-    try {
-      children = await fs.readdir(current, { withFileTypes: true });
-    } catch (error) {
-      // Baileys may remove an empty key directory while a snapshot is walking it.
-      // Treat that as a concurrent deletion, not a failed authentication backup.
-      if (error?.code === 'ENOENT') return;
-      throw error;
-    }
-    for (const entry of children) {
+    for (const entry of await fs.readdir(current, { withFileTypes: true })) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (!validRelativePath(relative)) continue;
       const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full, relative);
-      } else if (entry.isFile()) {
-        let data;
-        try {
-          data = await fs.readFile(full);
-        } catch (error) {
-          // One-time pre-key files are consumed and deleted by Baileys. A file
-          // can disappear between readdir() and readFile(); it must not abort
-          // the entire snapshot. A later queued snapshot captures the new state.
-          if (error?.code === 'ENOENT') continue;
-          throw error;
-        }
+      if (entry.isDirectory()) await walk(full, relative);
+      else if (entry.isFile()) {
+        const data = await fs.readFile(full);
         total += data.length;
         if (total > MAX_SNAPSHOT_BYTES) throw new Error('WhatsApp auth snapshot exceeds the configured safety limit.');
         entries[relative] = data.toString('base64');
@@ -185,6 +166,36 @@ function createWaAuthPersistence(options = {}) {
     return queue;
   }
 
+  // One-time wipe of the saved WhatsApp login (local files AND the database copy) so the
+  // bot can be paired again from a clean slate. It runs once per token: the token is stored
+  // with the database record, so leaving the variable set does not wipe the login again on
+  // the next restart. Use a new token value to reset again.
+  async function reset(token) {
+    const value = String(token || '').trim();
+    if (!value) return false;
+    const markerFile = path.join(path.dirname(authDir), `.wa-reset-${path.basename(authDir)}`);
+    const c = mongoUri ? await getCollection() : null;
+    const doc = c ? await c.findOne({ _id: id }) : null;
+    const lastToken = c
+      ? (doc ? doc.resetToken : null)
+      : await fs.readFile(markerFile, 'utf8').then((t) => t.trim(), () => null);
+    if (lastToken === value) return false;
+    await fs.rm(authDir, { recursive: true, force: true });
+    await fs.mkdir(authDir, { recursive: true, mode: 0o700 });
+    if (c) {
+      await c.updateOne(
+        { _id: id },
+        { $set: { revision: 0, resetToken: value, updatedAt: new Date() }, $unset: { payload: '' } },
+        { upsert: true },
+      );
+    } else {
+      await fs.writeFile(markerFile, value, { mode: 0o600 });
+    }
+    revision = 0;
+    writerFenced = false;
+    return true;
+  }
+
   async function initialize() {
     await fs.mkdir(authDir, { recursive: true, mode: 0o700 });
     await fs.chmod(authDir, 0o700);
@@ -267,7 +278,7 @@ function createWaAuthPersistence(options = {}) {
     collection = null;
   }
 
-  return { initialize, persist: schedulePersist, wrapKeyStore, close, get revision() { return revision; } };
+  return { initialize, reset, persist: schedulePersist, wrapKeyStore, close, get revision() { return revision; } };
 }
 
 module.exports = { createWaAuthPersistence, encrypt, decrypt, encryptionKey, readSnapshot, writeSnapshot };
