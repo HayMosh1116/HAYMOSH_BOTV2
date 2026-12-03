@@ -296,6 +296,21 @@ const PrinceAntiEdit = async (Prince, info) => {
 //   - never a chat the owner has written in recently (an ongoing conversation)
 //   - never a command, and at most one reply per person per cooldown (default 6 hours)
 function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
+    const VISIBLE_TYPES = [
+        "conversation", "extendedTextMessage", "imageMessage", "videoMessage", "audioMessage",
+        "documentMessage", "documentWithCaptionMessage", "stickerMessage", "contactMessage",
+        "contactsArrayMessage", "locationMessage", "liveLocationMessage", "pollCreationMessage",
+        "pollCreationMessageV3", "ptvMessage", "viewOnceMessage", "viewOnceMessageV2",
+        "viewOnceMessageV2Extension",
+    ];
+    const revoked = new Map(); // ids of messages the sender deleted for everyone -> time
+    const pending = new Set(); // chats with a reply already scheduled
+    const markRevoked = (id) => {
+        if (!id) return;
+        const now = Date.now();
+        for (const [k, t] of revoked) if (now - t > 10 * 60 * 1000) revoked.delete(k);
+        revoked.set(id, now);
+    };
     const lastReply = new Map(); // sender jid -> time of the last auto reply
     const lastOwnerMessage = new Map(); // chat jid -> time the owner last wrote there
     const isPrivateChat = (jid) => /@(s\.whatsapp\.net|lid)$/.test(String(jid || ""));
@@ -304,10 +319,16 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
     Prince.ev.on("messages.upsert", async ({ messages, type }) => {
         for (const m of messages || []) {
             try {
+                // Remember deletions-for-everyone so a deleted message never gets an answer.
+                if (m?.message?.protocolMessage?.type === 0) markRevoked(m.message.protocolMessage.key?.id);
                 const jid = m?.key?.remoteJid;
                 if (!m?.message || !isPrivateChat(jid)) continue;
+                // A message that names a group participant or is flagged as a broadcast did not
+                // come from a one-to-one chat, whatever the chat id looks like.
+                if (m.key.participant || m.broadcast) continue;
                 const content = m.message;
                 if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) continue;
+                if (m.messageStubType) continue; // system events are not conversations
 
                 // Remember when the owner writes in a chat: that conversation is not new.
                 if (m.key.fromMe) {
@@ -318,6 +339,13 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                 if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) continue;
                 // The AI chatbot already answers every message; do not double reply.
                 if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) continue;
+
+                // Only a message the person really typed or sent counts. WhatsApp also delivers
+                // invisible technical messages (poll votes, encrypted reactions, key syncs...)
+                // that must never start an auto reply.
+                const real = content.ephemeralMessage?.message || content;
+                const trigger = VISIBLE_TYPES.find((t) => real[t]);
+                if (!trigger) continue;
 
                 // Fresh messages only (WhatsApp can deliver old ones late after a reconnect).
                 const sentAt = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0) * 1000;
@@ -333,14 +361,45 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
 
                 const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
                 if (now - (lastReply.get(jid) || 0) < hours * 3600000) continue;
-                lastReply.set(jid, now);
+                if (pending.has(jid) || revoked.has(m.key.id)) continue;
+                pending.add(jid);
 
-                const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-                const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
-                await Prince.sendMessage(jid, { text }, { quoted: m });
+                // Wait a few seconds before answering. People who send something and delete it
+                // at once (spam, mistakes) get no reply, so the bot never starts a chat by itself.
+                const delayMs = Math.min(60, Math.max(0, Number(getSetting("AUTO_REPLY_DELAY_SECONDS", "8")))) * 1000;
+                const triggerId = m.key.id;
+                setTimeout(async () => {
+                    try {
+                        if (revoked.has(triggerId)) {
+                            console.log(`[AUTOREPLY] Skipped ${jid}: they deleted their message before the reply.`);
+                            return;
+                        }
+                        // Re-check: the owner may have switched it off or answered in the meantime.
+                        if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
+                        if (Date.now() - (lastOwnerMessage.get(jid) || 0) < activeHours * 3600000) return;
+                        lastReply.set(jid, Date.now());
+                        const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+                        const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+                        await Prince.sendMessage(jid, { text }, { quoted: m });
+                        const at = new Date((Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0)) * 1000).toISOString().slice(11, 19);
+                        console.log(`[AUTOREPLY] Replied to ${jid} (name: ${m.pushName || "unknown"}) after their ${trigger}, message id ${triggerId}, sent at ${at} UTC`);
+                    } catch (e) {
+                        console.error("Auto-reply error:", e.message);
+                    } finally {
+                        pending.delete(jid);
+                    }
+                }, delayMs);
             } catch (e) {
                 console.error("Auto-reply error:", e.message);
             }
+        }
+    });
+
+    // A deletion for everyone can also arrive as a message update (stub type REVOKE = 1).
+    Prince.ev.on("messages.update", (updates) => {
+        for (const u of updates || []) {
+            const stub = u?.update?.messageStubType;
+            if (u?.key?.id && (stub === 1 || stub === "REVOKE")) markRevoked(u.key.id);
         }
     });
 }
