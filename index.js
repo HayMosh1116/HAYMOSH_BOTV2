@@ -66,65 +66,15 @@ const {
 const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
-function getEditInfo(message, fallbackKey) {
-    // The event buffer can attach update payloads to the upsert wrapper OR
-    // merge editedMessage directly into the message object.
-    const candidates = [
-        message,
-        message?.message,
-        message?.update,
-        message?.update?.message,
-        message?.message?.update,
-        message?.message?.update?.message,
-    ].filter(Boolean);
-    for (const candidate of candidates) {
-        const protocol = candidate.protocolMessage;
-        const directEdited = candidate.editedMessage?.message || candidate.editedMessage;
-        const protocolType = protocol?.type;
-        const isProtocolEdit = protocolType === 14 || protocolType === "14" || protocolType === "MESSAGE_EDIT";
-        const edited = isProtocolEdit
-            ? (protocol.editedMessage?.message || protocol.editedMessage)
-            : directEdited;
-        if (!edited) continue;
-        const targetKey = (isProtocolEdit && protocol.key) || fallbackKey || candidate.key || message?.key;
-        if (!targetKey?.id) continue;
-        return {
-            originalId: targetKey.id,
-            chatJid: targetKey.remoteJid || fallbackKey?.remoteJid || message?.key?.remoteJid,
-            newMessage: edited,
-            key: targetKey,
-        };
-    }
-    return null;
+function getEditInfo(message) {
+    const direct = message?.protocolMessage;
+    const wrapped = message?.editedMessage?.message?.protocolMessage;
+    const isEdit = (pm) => pm && (pm.type === 14 || pm.type === "MESSAGE_EDIT");
+    const pm = isEdit(direct) ? direct : isEdit(wrapped) ? wrapped : null;
+    if (!pm?.key?.id || !pm.editedMessage) return null;
+    return { originalId: pm.key.id, newMessage: pm.editedMessage };
 }
 
-function getEditUpdateInfo(update) {
-    const candidates = [
-        update?.update?.message,
-        update?.message,
-        update?.editedMessage,
-        update?.update,
-    ].filter(Boolean);
-    for (const candidate of candidates) {
-        const protocol = candidate.protocolMessage;
-        const directEdited = candidate.editedMessage?.message || candidate.editedMessage;
-        const protocolType = protocol?.type;
-        const isProtocolEdit = protocolType === 14 || protocolType === "14" || protocolType === "MESSAGE_EDIT";
-        const edited = isProtocolEdit
-            ? (protocol.editedMessage?.message || protocol.editedMessage)
-            : directEdited;
-        if (!edited) continue;
-        const key = (isProtocolEdit && protocol.key) || update?.key || candidate.key;
-        if (!key?.id) continue;
-        return {
-            originalId: key.id,
-            chatJid: key.remoteJid || update?.key?.remoteJid,
-            newMessage: edited,
-            key,
-        };
-    }
-    return null;
-}
 const {
     Sticker,
     createSticker,
@@ -490,13 +440,6 @@ function teardownSocket(sock) {
 async function startPrince() {
     if (isShuttingDown || startInProgress) return;
     startInProgress = true;
-    // On a cold boot (including a fresh QR repair), WhatsApp may deliver recent
-    // messages as offline `append` events. Give only recent, non-self messages
-    // a short catch-up window; older history remains excluded by the dispatcher.
-    if (!reconnectAppendWindow) {
-        const startupNow = Date.now();
-        reconnectAppendWindow = { sinceMs: startupNow - 2 * 60 * 1000, untilMs: startupNow + 2 * 60 * 1000 };
-    }
     try {
         // Never run two sockets on one session: an orphaned old socket can stay
         // connected (bot looks online) while its handlers ignore every message.
@@ -546,10 +489,10 @@ async function startPrince() {
             },
             getMessage: async (key) => {
                 if (store) {
-                    const msg = store.loadMessage(key.remoteJid, key.id, key);
+                    const msg = store.loadMessage(key.remoteJid, key.id);
                     return msg?.message || undefined;
                 }
-                return undefined;
+                return { conversation: "Error occurred" };
             },
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
@@ -616,24 +559,6 @@ async function startPrince() {
             Prince.ws.on("CB:status", ackStatusStanza);
         } catch (error) {
             console.warn("Could not register the status stanza handler:", error?.message || error);
-        }
-
-        // Temporary, content-free diagnostics: confirm whether raw incoming message
-        // stanzas reach the Baileys socket before its decrypt/decode pipeline.
-        // This listener is observational only; it does not ack, mutate, or consume nodes.
-        let rawMessageDiagCount = 0;
-        try {
-            Prince.ws.on("CB:message", (node) => {
-                if (Prince !== thisPrince) return;
-                rawMessageDiagCount += 1;
-                const children = Array.isArray(node?.content) ? node.content : [];
-                const hasEncryptedPayload = children.some((child) => child?.tag === "enc");
-                console.log(
-                    `[WA-RAW-MESSAGE] stanza=${rawMessageDiagCount} idPresent=${!!node?.attrs?.id} encryptedPayload=${hasEncryptedPayload}`
-                );
-            });
-        } catch (error) {
-            console.warn("[WA-RAW-MESSAGE] Could not register diagnostic listener:", error?.message || error);
         }
 
         let devPingConnectionStatus = "connecting";
@@ -779,47 +704,34 @@ async function startPrince() {
         let Mayel = { chats: {} };
         const botJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
         const botOwnerJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
-        const antiEditOwnerJid = String(ownerNumber || "").replace(/\D/g, "")
-            ? `${String(ownerNumber).replace(/\D/g, "")}@s.whatsapp.net`
-            : botJid;
 
         // ---- anti-edit ----
         // When someone edits a message, send the owner the text before and after.
         // Setting: ANTIEDIT = chat / group / all / off, with a per-group override.
         const handledEdits = new Map(); // "id|text" -> time, so one edit alerts only once
-        const normalizeEditJid = (jid) => String(jid || "").toLowerCase().replace(/:\\d+(?=@)/g, "");
         const processEdit = async ({ chatJid, originalId, newMessage, sender }) => {
             try {
                 if (!chatJid || !originalId || !newMessage || chatJid === "status@broadcast") return;
-                const editedText = newMessage.conversation || newMessage.extendedTextMessage?.text
-                    || newMessage.imageMessage?.caption || newMessage.videoMessage?.caption
-                    || newMessage.documentMessage?.caption || "";
-                const dedupeKey = `${normalizeEditJid(chatJid)}|${originalId}|${editedText}`;
+
+                const editedText =
+                    newMessage.conversation ||
+                    newMessage.extendedTextMessage?.text ||
+                    newMessage.imageMessage?.caption ||
+                    newMessage.videoMessage?.caption ||
+                    newMessage.documentMessage?.caption ||
+                    "";
+                const dedupeKey = `${originalId}|${editedText}`;
                 const now = Date.now();
                 for (const [k, t] of handledEdits) if (now - t > 120000) handledEdits.delete(k);
                 if (handledEdits.has(dedupeKey)) return;
                 handledEdits.set(dedupeKey, now);
 
-                // Match the original by message ID first; WhatsApp may expose
-                // the same chat as a PN JID on one event and a LID on another.
-                let storedChat = chatJid;
-                let stored = (Mayel.chats[chatJid] || []).find((m) => m.key?.id === originalId);
-                if (!stored) {
-                    const target = normalizeEditJid(chatJid);
-                    for (const [jid, messages] of Object.entries(Mayel.chats || {})) {
-                        const jidMatches = normalizeEditJid(jid) === target;
-                        const candidate = (messages || []).find((m) => m.key?.id === originalId);
-                        if (candidate && (jidMatches || !stored)) {
-                            stored = candidate;
-                            storedChat = jid;
-                            if (jidMatches) break;
-                        }
-                    }
-                }
+                // Keep the stored copy current so a second edit shows the previous version.
+                const stored = (Mayel.chats[chatJid] || []).find((m) => m.key.id === originalId);
                 const oldMessage = stored?.message;
                 if (stored) stored.message = newMessage;
 
-                const isGroup = String(chatJid).endsWith("@g.us");
+                const isGroup = chatJid.endsWith("@g.us");
                 const groupOverride = isGroup
                     ? String(getGroupSetting(chatJid, "ANTIEDIT", "") || "").toLowerCase()
                     : "";
@@ -828,118 +740,126 @@ async function startPrince() {
                 else if (groupOverride === "off") shouldExecute = false;
                 else {
                     const mode = String(getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")).toLowerCase();
-                    if (mode === "all" || mode === "on") shouldExecute = true;
+                    if (mode === "all") shouldExecute = true;
                     else if (mode === "chat" && !isGroup) shouldExecute = true;
                     else if (mode === "group" && isGroup) shouldExecute = true;
                 }
-                console.log(`[ANTIEDIT] detected chat=${chatJid} id=${originalId} cached=${Boolean(stored)} mode=${groupOverride || getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} enabled=${shouldExecute} destinationConfigured=${Boolean(antiEditOwnerJid)}`);
                 if (!shouldExecute) return;
-                if (!antiEditOwnerJid) {
-                    console.error("[ANTIEDIT] OWNER_NUMBER is not configured; notification cannot be delivered.");
-                    return;
-                }
+                if (sender === botJid || sender === botOwnerJid) return;
+
                 let groupName = "";
                 if (isGroup) {
-                    try { groupName = (await Prince.groupMetadata(chatJid)).subject; } catch (e) {}
+                    try {
+                        groupName = (await Prince.groupMetadata(chatJid)).subject;
+                    } catch (e) {}
                 }
-                await PrinceAntiEdit(Prince, {
-                    chatJid, groupName,
-                    sender: sender || stored?.originalSender || chatJid,
-                    oldMessage, newMessage, botOwnerJid: antiEditOwnerJid,
-                });
-                console.log(`[ANTIEDIT] owner notification sent originalId=${originalId}`);
+                await PrinceAntiEdit(Prince, { chatJid, groupName, sender, oldMessage, newMessage, botOwnerJid });
             } catch (error) {
                 logger.error("Anti-edit system error:", error);
             }
         };
         // ---- end anti-edit ----
 
-        const processDeleteProtocol = async ({ chatJid, deletedId, key, deletedByMessage }) => {
-            if (!chatJid || !deletedId || chatJid === "status@broadcast") return;
-            let storedChat = chatJid;
-            let deletedMsg = (Mayel.chats[chatJid] || []).find((m) => m.key?.id === deletedId);
-            // WhatsApp can represent the same conversation as PN, LID, or an
-            // alternate JID across the original and revoke events.
-            if (!deletedMsg) {
-                for (const [jid, messages] of Object.entries(Mayel.chats || {})) {
-                    const candidate = (messages || []).find((m) => m.key?.id === deletedId);
-                    if (candidate) {
-                        deletedMsg = candidate;
-                        storedChat = jid;
-                        break;
-                    }
-                }
+        // ---- anti-delete ----
+        const handledDeletes = new Map(); // deleted message id -> time (one alert per deletion)
+        let lastDeleteNoteAt = 0;
+        const deleteNote = (text) => {
+            if (Date.now() - lastDeleteNoteAt < 5000) return;
+            lastDeleteNoteAt = Date.now();
+            console.log(`[ANTIDELETE] ${text}`);
+        };
+        // The same chat can show up under a phone-number JID or a LID, so if the id is
+        // not in the chat the deletion names, look through every chat before giving up.
+        const findStoredMessage = (chatJid, id) => {
+            const inChat = (Mayel.chats[chatJid] || []).find((m) => m.key.id === id);
+            if (inChat) return { chat: chatJid, msg: inChat };
+            for (const [jid, list] of Object.entries(Mayel.chats)) {
+                const hit = list.find((m) => m.key.id === id);
+                if (hit) return { chat: jid, msg: hit };
             }
-            if (!deletedMsg?.message) return;
+            return null;
+        };
+        const processDelete = async ({ chatJid, deletedId, carrierKey, deleterPushName }) => {
+            try {
+                if (!chatJid || !deletedId) return;
+                const now = Date.now();
+                for (const [k, t] of handledDeletes) if (now - t > 120000) handledDeletes.delete(k);
+                if (handledDeletes.has(deletedId)) return;
+                handledDeletes.set(deletedId, now);
 
-            const deleter = key?.participantPn || key?.participant || key?.senderPn || key?.remoteJid || chatJid;
-            const deleterPushName = key?.pushName || deletedByMessage?.pushName;
-            if (deleter === botJid || deleter === botOwnerJid) return;
+                const mode = String(getSetting("ANTIDELETE", antiDelete)).toLowerCase();
+                const isGroup = chatJid.endsWith("@g.us");
+                // Per-group override (.antidelete on/off inside a group) wins; otherwise
+                // fall back to the global mode. Read from the database on every event.
+                const groupOverride = isGroup
+                    ? String(getGroupSetting(chatJid, "ANTIDELETE", "") || "").toLowerCase()
+                    : "";
+                let shouldExecute = false;
+                if (groupOverride === "on") shouldExecute = true;
+                else if (groupOverride === "off") shouldExecute = false;
+                else if (mode === "all") shouldExecute = true;
+                else if (mode === "chat" && !isGroup) shouldExecute = true;
+                else if (mode === "group" && isGroup) shouldExecute = true;
 
-            const isGroup = String(chatJid).endsWith("@g.us") || String(storedChat).endsWith("@g.us");
-            const groupOverride = isGroup
-                ? String(getGroupSetting(chatJid, "ANTIDELETE", "") || getGroupSetting(storedChat, "ANTIDELETE", "") || "").toLowerCase()
-                : "";
-            const mode = String(getSetting("ANTIDELETE", antiDelete)).toLowerCase();
-            const shouldExecute = groupOverride === "on"
-                ? true
-                : groupOverride === "off"
-                    ? false
-                    : mode === "all" || (mode === "chat" && !isGroup) || (mode === "group" && isGroup);
+                const found = findStoredMessage(chatJid, deletedId);
+                if (!shouldExecute) {
+                    if (found) {
+                        Mayel.chats[found.chat] = Mayel.chats[found.chat].filter((m) => m.key.id !== deletedId);
+                    }
+                    deleteNote(`A message was deleted in ${chatJid} but anti-delete is OFF here (mode: ${mode}). Use .antidelete all`);
+                    return;
+                }
+                const deletedMsg = found?.msg;
+                if (!deletedMsg?.message) {
+                    deleteNote(`A message was deleted in ${chatJid} but the bot has no copy of it (it arrived while the bot was offline or before it last restarted).`);
+                    return;
+                }
 
-            if (shouldExecute) {
+                const deleter =
+                    carrierKey?.participantPn ||
+                    carrierKey?.participant ||
+                    carrierKey?.senderPn ||
+                    carrierKey?.remoteJid ||
+                    chatJid;
+                if (deleter === botJid || deleter === botOwnerJid) return;
+
                 let groupName = "";
                 if (isGroup) {
-                    try { groupName = (await Prince.groupMetadata(chatJid || storedChat))?.subject || ""; } catch (_) {}
+                    try {
+                        groupName = (await Prince.groupMetadata(chatJid)).subject;
+                    } catch (e) {}
                 }
                 await PrinceAntiDelete(
                     Prince,
                     { ...deletedMsg, groupName },
-                    { ...(key || {}), remoteJid: chatJid },
+                    { ...(carrierKey || {}), remoteJid: chatJid },
                     deleter,
                     deletedMsg.originalSender,
                     botOwnerJid,
                     deleterPushName,
                     deletedMsg.originalPushName,
                 );
+                Mayel.chats[found.chat] = Mayel.chats[found.chat].filter((m) => m.key.id !== deletedId);
+            } catch (error) {
+                logger.error("Anti-delete system error:", error);
             }
-            Mayel.chats[storedChat] = (Mayel.chats[storedChat] || []).filter((m) => m.key?.id !== deletedId);
         };
+        // ---- end anti-delete ----
 
-        Prince.ev.on("messages.upsert", async ({ messages = [] } = {}) => {
-            console.log(`[ANTIEDIT] messages.upsert received count=${messages.length}`);
-            for (const ms of messages) {
-              try {
-                // Log structure only (never message text, IDs, or JIDs) so encrypted/edit payloads can be identified safely.
-                const msgBody = ms?.message;
-                const secretBody = msgBody?.secretEncryptedMessage;
-                const protocolBody = msgBody?.protocolMessage;
-                console.log(
-                    `[ANTIEDIT] upsert shape messageKeys=${Object.keys(msgBody || {}).join(",") || "none"} secretKeys=${Object.keys(secretBody || {}).join(",") || "none"} protocolType=${protocolBody?.type ?? "none"} hasEditedMessage=${Boolean(protocolBody?.editedMessage || msgBody?.editedMessage)}`
-                );
-                const mergedRevoke = ms?.messageStubType === 1
-                    || ms?.messageStubType === "1"
-                    || ms?.messageStubType === "REVOKE";
-                if (mergedRevoke) {
-                    await processDeleteProtocol({
-                        chatJid: ms?.key?.remoteJid || ms?.key?.remoteJidAlt,
-                        deletedId: ms?.key?.id,
-                        key: ms?.key,
-                        deletedByMessage: ms,
-                    });
-                    continue;
-                }
-                if (!ms?.message) continue;
+
+        // Anti-delete: remember recent messages and report deletions.
+        const handleStoredMessage = async (ms) => {
+            try {
+                if (!ms?.message) return;
 
                 const { key } = ms;
-                if (!key?.remoteJid) continue;
-                if (key.remoteJid === "status@broadcast") continue;
+                if (!key?.remoteJid) return;
+                if (key.remoteJid === "status@broadcast") return;
                 const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
-                const editInfo = isDeleteProtocol ? null : getEditInfo(ms, key);
                 // A group admin deletion can arrive as fromMe on some
                 // multi-device sessions. Process delete protocols first;
                 // ordinary messages sent by the bot are still ignored below.
-                if (key.fromMe && !isDeleteProtocol && !editInfo) return;
+                if (key.fromMe && !isDeleteProtocol) return;
 
                 const sender =
                     key.senderPn ||
@@ -948,18 +868,18 @@ async function startPrince() {
                     key.remoteJid;
                 const senderPushName = key.pushName || ms.pushName;
 
-                if (!isDeleteProtocol && !editInfo && (sender === botJid || sender === botOwnerJid || key.fromMe))
+                if (!isDeleteProtocol && (sender === botJid || sender === botOwnerJid || key.fromMe))
                     return;
 
+                const editInfo = isDeleteProtocol ? null : getEditInfo(ms.message);
                 if (editInfo) {
-                    console.log(`[ANTIEDIT] upsert event received chat=${key.remoteJid} id=${editInfo.originalId} merged=${Boolean(ms.update || ms.message?.editedMessage)}`);
                     await processEdit({
-                        chatJid: editInfo.chatJid || key.remoteJid,
+                        chatJid: key.remoteJid,
                         originalId: editInfo.originalId,
                         newMessage: editInfo.newMessage,
-                        sender: sender || editInfo.key?.senderPn || editInfo.key?.participantPn || editInfo.key?.participant,
+                        sender,
                     });
-                    continue;
+                    return;
                 }
 
                 if (!isDeleteProtocol) {
@@ -979,58 +899,46 @@ async function startPrince() {
                 }
 
                 if (isDeleteProtocol) {
-                    const deleteKey = ms.message.protocolMessage.key || {};
-                    await processDeleteProtocol({
-                        chatJid: key.remoteJid || key.remoteJidAlt,
-                        deletedId: deleteKey.id,
-                        key,
-                        deletedByMessage: ms,
+                    await processDelete({
+                        chatJid: key.remoteJid,
+                        deletedId: ms.message.protocolMessage.key?.id,
+                        carrierKey: key,
+                        deleterPushName: key.pushName || ms.pushName,
                     });
                 }
-              } catch (error) {
-                logger.error("Anti-delete/edit system error:", error);
-              }
+            } catch (error) {
+                logger.error("Anti-delete system error:", error);
             }
+        };
+        Prince.ev.on("messages.upsert", async ({ messages }) => {
+            // WhatsApp can deliver several messages in one batch: handle every one of them.
+            for (const ms of messages || []) await handleStoredMessage(ms);
         });
 
         // Edits can also arrive as message updates; processEdit ignores duplicates.
         Prince.ev.on("messages.update", async (updates) => {
-            const batch = Array.isArray(updates) ? updates : (updates ? [updates] : []);
-            console.log(`[ANTIEDIT] messages.update received count=${batch.length}`);
-            for (const u of batch) {
+            for (const u of updates || []) {
                 try {
-                    const updateBody = u?.update?.message || u?.message || u?.update;
-                    const stubType = u?.update?.messageStubType;
-                    const isRevokeUpdate = stubType === 1 || stubType === "1" || stubType === "REVOKE";
-                    if (isRevokeUpdate) {
-                        await processDeleteProtocol({
-                            chatJid: u?.key?.remoteJid || u?.key?.remoteJidAlt,
-                            deletedId: u?.key?.id,
-                            key: u?.key,
-                            deletedByMessage: u,
+                    const key = u?.key;
+                    // A deletion for everyone can also arrive as an update (stub type REVOKE = 1).
+                    const stub = u?.update?.messageStubType;
+                    if (key?.id && key.remoteJid && !key.fromMe && (stub === 1 || stub === "REVOKE")) {
+                        await processDelete({
+                            chatJid: key.remoteJid,
+                            deletedId: key.id,
+                            carrierKey: u.update.key || key,
+                            deleterPushName: undefined,
                         });
                         continue;
                     }
-                    const secretBody = updateBody?.secretEncryptedMessage;
-                    const protocolBody = updateBody?.protocolMessage;
-                    console.log(
-                        `[ANTIEDIT] update shape updateKeys=${Object.keys(u?.update || {}).join(",") || "none"} messageKeys=${Object.keys(updateBody || {}).join(",") || "none"} secretKeys=${Object.keys(secretBody || {}).join(",") || "none"} protocolType=${protocolBody?.type ?? "none"} hasEditedMessage=${Boolean(protocolBody?.editedMessage || updateBody?.editedMessage)}`
-                    );
-                    const edit = getEditUpdateInfo(u);
-                    if (!edit) {
-                        // Safe diagnostic: deliberately log only routing metadata, never message text.
-                        const updateMessage = u?.update?.message || u?.message;
-                        if (updateMessage?.editedMessage || updateMessage?.protocolMessage) {
-                            console.log(`[ANTIEDIT] update candidate ignored id=${u?.key?.id || "unknown"} chat=${u?.key?.remoteJid || "unknown"}`);
-                        }
-                        continue;
-                    }
-                    const key = u?.key || edit.key || {};
-                    console.log(`[ANTIEDIT] update event received chat=${edit.chatJid || "unknown"} id=${edit.originalId}`);
+                    const edited =
+                        u?.update?.message?.editedMessage?.message ||
+                        u?.update?.message?.protocolMessage?.editedMessage;
+                    if (!key?.id || !key.remoteJid || key.fromMe || !edited) continue;
                     await processEdit({
-                        chatJid: edit.chatJid,
-                        originalId: edit.originalId,
-                        newMessage: edit.newMessage,
+                        chatJid: key.remoteJid,
+                        originalId: key.id,
+                        newMessage: edited,
                         sender: key.senderPn || key.participantPn || key.participant || key.remoteJid,
                     });
                 } catch (e) {
