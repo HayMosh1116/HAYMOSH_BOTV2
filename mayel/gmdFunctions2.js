@@ -7,7 +7,6 @@ const { getSetting, addWarning, resetWarnings } = require("./gmdSudoUtil");
 const logger = require("prince-baileys/lib/Utils/logger").default.child({});
 const { isJidGroup, downloadMediaMessage, getContentType } = require("prince-baileys");
 const mediaCache = require("./mediaCache");
-const autoReplyStore = require("./autoReplyStore");
 const { isProtectedDeveloperAsync } = require("./developerProtection");
 
 const {
@@ -290,97 +289,57 @@ const PrinceAntiEdit = async (Prince, info) => {
 // ---- end anti-edit ----
 
 // ---- auto reply ----
-// When AUTO_REPLY is on, answers private messages with a fixed message,
-// at most once per sender per cooldown (default 6 hours).
-const autoReplyInstalled = new WeakSet();
-const autoReplyLastReply = new Map(); // sender jid -> successful reply time
-const autoReplyInFlight = new Set(); // sender jid -> currently sending
-const autoReplyHandledMessages = new Map(); // message id -> timestamp
+// Strict auto reply. When AUTO_REPLY is on, the bot answers ONLY a person who starts a
+// private (DM) conversation by messaging first:
+//   - private chats only (never groups, statuses, channels or broadcasts)
+//   - only fresh messages (nothing that was delivered late after a reconnect)
+//   - never a chat the owner has written in recently (an ongoing conversation)
+//   - never a command, and at most one reply per person per cooldown (default 6 hours)
 function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
-    if (!Prince?.ev?.on || autoReplyInstalled.has(Prince)) return;
-    autoReplyInstalled.add(Prince);
-    const MESSAGE_DEDUPE_MS = 10 * 60 * 1000;
-
+    const lastReply = new Map(); // sender jid -> time of the last auto reply
+    const lastOwnerMessage = new Map(); // chat jid -> time the owner last wrote there
+    const isPrivateChat = (jid) => /@(s\.whatsapp\.net|lid)$/.test(String(jid || ""));
     const on = (v) => ["true", "on"].includes(String(v).toLowerCase());
-    const isPrivateChat = (jid) => jid && !jid.endsWith("@g.us")
-        && !jid.endsWith("@broadcast") && !jid.endsWith("@newsletter")
-        && jid !== "status@broadcast";
-    const prune = (now) => {
-        for (const [id, timestamp] of autoReplyHandledMessages) {
-            if (now - timestamp > MESSAGE_DEDUPE_MS) autoReplyHandledMessages.delete(id);
-            else break;
-        }
-        if (autoReplyHandledMessages.size > 2000) {
-            const oldest = autoReplyHandledMessages.keys().next().value;
-            if (oldest) autoReplyHandledMessages.delete(oldest);
-        }
-    };
 
-    const sendAutoReply = async (jid, quoted, dedupeId) => {
-        // Auto-reply is deliberately DM-only. Never reply to group members,
-        // even when a group event or group-originated call contains a caller.
-        if (!isPrivateChat(jid)) return false;
-        if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return false;
-        if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) return false;
-
-        const now = Date.now();
-        prune(now);
-        if (dedupeId && autoReplyHandledMessages.has(dedupeId)) return false;
-        if (dedupeId) autoReplyHandledMessages.set(dedupeId, now);
-
-        const stored = await autoReplyStore.getUser(jid);
-        const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
-        const storedLastReply = stored?.lastRepliedAt ? new Date(stored.lastRepliedAt).getTime() : 0;
-        const lastReplyAt = Math.max(autoReplyLastReply.get(jid) || 0, storedLastReply || 0);
-        if (now - lastReplyAt < hours * 3600000 || autoReplyInFlight.has(jid)) return false;
-
-        const custom = String(stored?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-        const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
-        autoReplyInFlight.add(jid);
-        try {
-            await Prince.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
-            const sentAt = Date.now();
-            autoReplyLastReply.set(jid, sentAt);
-            autoReplyStore.markReplied(jid, sentAt).catch((error) => {
-                console.warn(`[AUTO-REPLY] Cooldown persistence failed: ${error.message}`);
-            });
-            return true;
-        } finally {
-            autoReplyInFlight.delete(jid);
-        }
-    };
-
-    Prince.ev.on("messages.upsert", async ({ messages = [], type }) => {
-        if (type !== "notify") return;
-        for (const m of messages) {
+    Prince.ev.on("messages.upsert", async ({ messages, type }) => {
+        for (const m of messages || []) {
             try {
-                if (!m?.message || m.key?.fromMe) continue;
-                const jid = m.key?.remoteJid;
-                if (!isPrivateChat(jid)) continue;
-
+                const jid = m?.key?.remoteJid;
+                if (!m?.message || !isPrivateChat(jid)) continue;
                 const content = m.message;
                 if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) continue;
-                const body = mediaCache.getText(content).trim();
+
+                // Remember when the owner writes in a chat: that conversation is not new.
+                if (m.key.fromMe) {
+                    lastOwnerMessage.set(jid, Date.now());
+                    continue;
+                }
+                if (type !== "notify") continue;
+                if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) continue;
+                // The AI chatbot already answers every message; do not double reply.
+                if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) continue;
+
+                // Fresh messages only (WhatsApp can deliver old ones late after a reconnect).
+                const sentAt = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0) * 1000;
+                if (!sentAt || Date.now() - sentAt > 2 * 60 * 1000) continue;
+
+                const body = content.conversation || content.extendedTextMessage?.text || "";
                 const prefix = String((getPrefix && getPrefix()) || "");
-                if (prefix && body.startsWith(prefix)) continue; // a command, not a chat
-                const messageId = m.key?.id;
-                await sendAutoReply(jid, m, messageId);
+                if (prefix && body.trim().startsWith(prefix)) continue; // a command, not a chat
+
+                const now = Date.now();
+                const activeHours = Math.max(0, Number(getSetting("AUTO_REPLY_ACTIVE_HOURS", "24")) || 0);
+                if (now - (lastOwnerMessage.get(jid) || 0) < activeHours * 3600000) continue;
+
+                const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
+                if (now - (lastReply.get(jid) || 0) < hours * 3600000) continue;
+                lastReply.set(jid, now);
+
+                const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+                const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+                await Prince.sendMessage(jid, { text }, { quoted: m });
             } catch (e) {
                 console.error("Auto-reply error:", e.message);
-            }
-        }
-    });
-
-    Prince.ev.on("call", async (calls = []) => {
-        for (const call of calls || []) {
-            try {
-                if (call?.status !== "offer") continue;
-                const jid = call.from || call.chatId || call.remoteJid;
-                // A call from a group must never trigger an auto-reply.
-                if (!isPrivateChat(jid)) continue;
-                await sendAutoReply(jid, null, `call:${call.id || `${jid}:${call.timestamp || Date.now()}`}`);
-            } catch (e) {
-                console.error("Auto-reply call error:", e.message);
             }
         }
     });
@@ -478,7 +437,7 @@ let lastDecryptLogAt = 0;
 
 const PrinceViewOnce = (Prince) => {
     // One listener handles caching, reactions and plain wow/lol replies.
-    Prince.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
+    Prince.ev.on("messages.upsert", async ({ messages }) => {
         for (const ms of messages || []) {
             try {
                 if (ms?.key?.id && !ms.message) {
@@ -490,19 +449,16 @@ const PrinceViewOnce = (Prince) => {
                         ms.key.id,
                         `the message reached the bot but WhatsApp could not decrypt it${detail ? ` (${detail})` : ""}`,
                     );
-                    // Ask the primary phone to resend ciphertext placeholders. Include
-                    // group messages too; their key must retain participant.
-                    const needsResend = Number(ms.messageStubType) === 2
-                        || /absent from node|bad mac|no session found|cannot decrypt/i.test(detail)
-                        || (!detail && (upsertType === "notify" || !upsertType));
-                    const jid = ms.key.remoteJid || "";
-                    if (needsResend && jid && !jid.endsWith("@broadcast")
-                        && !jid.endsWith("@newsletter") && jid !== "status@broadcast") {
-                        const result = await mediaCache.requestPlaceholderResend(Prince, ms.key);
-                        if (result.requested) console.log(`[VIEWONCE] phone resend request sent for ${ms.key.id}`);
-                        else if (result.alreadyPending) console.log(`[VIEWONCE] phone resend already pending for ${ms.key.id}; waiting for the library's request`);
-                        else if (result.error) console.warn(`[VIEWONCE] placeholder resend failed for ${ms.key.id}: ${result.error.message || result.error}`);
-                        else console.warn(`[VIEWONCE] phone resend was not sent for ${ms.key.id}`);
+                    // Experiment: for a private message that arrived as an empty placeholder
+                    // (typical for view-once), ask the phone to send the real content again.
+                    if (/absent from node/i.test(detail)
+                        && ms.key.remoteJid
+                        && !ms.key.remoteJid.endsWith("@g.us")
+                        && !ms.key.remoteJid.endsWith("@broadcast")
+                        && typeof Prince.requestPlaceholderResend === "function") {
+                        Promise.resolve(Prince.requestPlaceholderResend(ms.key))
+                            .then(() => console.log(`[VIEWONCE] asked the phone to resend ${ms.key.id}`))
+                            .catch((e) => console.warn(`[VIEWONCE] resend request failed: ${e?.message || e}`));
                     }
                     if (Date.now() - lastDecryptLogAt > 10000) {
                         lastDecryptLogAt = Date.now();
@@ -511,17 +467,8 @@ const PrinceViewOnce = (Prince) => {
                     continue;
                 }
                 if (!ms?.message || !ms.key?.id) continue;
-                // A phone resend may arrive without the View Once wrapper. If this
-                // stanza ID has an active placeholder-resend request, cache the
-                // recovered image/video/audio anyway so .vv can pick it up.
-                if (mediaCache.isResendPending(ms.key.id)) {
-                    const recovered = mediaCache.unwrapMessage(ms.message);
-                    if (["imageMessage", "videoMessage", "audioMessage"].includes(recovered.type)) {
-                        await mediaCache.prefetch(Prince, ms);
-                    }
-                }
                 cacheViewOnce(Prince, ms);
-                if (mediaCache.unwrapMessage(ms.message).message?.reactionMessage) await handleReaction(Prince, ms);
+                if (ms.message.reactionMessage) await handleReaction(Prince, ms);
                 else await handlePlainReveal(Prince, ms);
             } catch (err) {
                 console.error("PrinceViewOnce error:", err.message);
@@ -545,7 +492,7 @@ function isOwnerMsg(Prince, ms) {
 
 // React with ❤️ 😂 😎 etc. on a cached view-once -> sent to owner's DM.
 async function handleReaction(Prince, ms) {
-    const reaction = mediaCache.unwrapMessage(ms.message).message.reactionMessage;
+    const reaction = ms.message.reactionMessage;
     if (!REACT_EMOJIS.has(reaction.text)) return;
     if (!isOwnerMsg(Prince, ms)) return;
     const reactedKeyId = reaction.key?.id;
@@ -570,20 +517,18 @@ async function handleReaction(Prince, ms) {
 
 // Owner replies "wow"/"lol" (or wow2/lol2 for DM only) to a view-once.
 async function handlePlainReveal(Prince, ms) {
-    const text = mediaCache.getText(ms.message).trim().toLowerCase();
+    const text = (ms.message.conversation || ms.message.extendedTextMessage?.text || "").trim().toLowerCase();
     if (!["wow", "lol", "wow2", "lol2"].includes(text)) return;
     if (!isOwnerMsg(Prince, ms)) return;
 
-    const ctx = mediaCache.getContextInfo(ms.message)
-        || mediaCache.getContextInfo(ms.message?.extendedTextMessage?.contextInfo)
-        || {};
-    const quotedKey = ctx?.stanzaId || ctx?.messageId || ctx?.quotedMessage?.key?.id;
+    const ctx = ms.message.extendedTextMessage?.contextInfo;
+    const quotedKey = ctx?.stanzaId;
     if (!quotedKey) return;
 
     let fallback = null;
     if (ctx.quotedMessage) {
         const q = mediaCache.unwrapMessage(ctx.quotedMessage);
-        if (q.type && q.viewOnce) fallback = { type: q.type, media: q.media, from: ms.key.remoteJid, key: { participant: ctx.participant } };
+        if (q.type) fallback = { type: q.type, media: q.media, from: ms.key.remoteJid, key: { participant: ctx.participant } };
     }
     if (!_voCache.has(quotedKey) && !fallback) return;
     const type = (_voCache.get(quotedKey) || fallback).type;
@@ -596,7 +541,7 @@ async function handlePlainReveal(Prince, ms) {
     );
     const ownerDM = Prince.user?.id ? normalizeNum(Prince.user.id) + "@s.whatsapp.net" : null;
     if (!content) {
-        if (ownerDM) await Prince.sendMessage(ownerDM, { text: mediaCache.VIEW_ONCE_UNAVAILABLE });
+        if (ownerDM) await Prince.sendMessage(ownerDM, { text: "⚠️ That view-once media is no longer available to download." });
         return;
     }
     if (text === "wow2" || text === "lol2") {
