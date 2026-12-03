@@ -854,6 +854,58 @@ async function startPrince() {
         };
         // ---- end anti-edit ----
 
+        const processDeleteProtocol = async ({ chatJid, deletedId, key, deletedByMessage }) => {
+            if (!chatJid || !deletedId || chatJid === "status@broadcast") return;
+            let storedChat = chatJid;
+            let deletedMsg = (Mayel.chats[chatJid] || []).find((m) => m.key?.id === deletedId);
+            // WhatsApp can represent the same conversation as PN, LID, or an
+            // alternate JID across the original and revoke events.
+            if (!deletedMsg) {
+                for (const [jid, messages] of Object.entries(Mayel.chats || {})) {
+                    const candidate = (messages || []).find((m) => m.key?.id === deletedId);
+                    if (candidate) {
+                        deletedMsg = candidate;
+                        storedChat = jid;
+                        break;
+                    }
+                }
+            }
+            if (!deletedMsg?.message) return;
+
+            const deleter = key?.participantPn || key?.participant || key?.senderPn || key?.remoteJid || chatJid;
+            const deleterPushName = key?.pushName || deletedByMessage?.pushName;
+            if (deleter === botJid || deleter === botOwnerJid) return;
+
+            const isGroup = String(chatJid).endsWith("@g.us") || String(storedChat).endsWith("@g.us");
+            const groupOverride = isGroup
+                ? String(getGroupSetting(chatJid, "ANTIDELETE", "") || getGroupSetting(storedChat, "ANTIDELETE", "") || "").toLowerCase()
+                : "";
+            const mode = String(getSetting("ANTIDELETE", antiDelete)).toLowerCase();
+            const shouldExecute = groupOverride === "on"
+                ? true
+                : groupOverride === "off"
+                    ? false
+                    : mode === "all" || (mode === "chat" && !isGroup) || (mode === "group" && isGroup);
+
+            if (shouldExecute) {
+                let groupName = "";
+                if (isGroup) {
+                    try { groupName = (await Prince.groupMetadata(chatJid || storedChat))?.subject || ""; } catch (_) {}
+                }
+                await PrinceAntiDelete(
+                    Prince,
+                    { ...deletedMsg, groupName },
+                    { ...(key || {}), remoteJid: chatJid },
+                    deleter,
+                    deletedMsg.originalSender,
+                    botOwnerJid,
+                    deleterPushName,
+                    deletedMsg.originalPushName,
+                );
+            }
+            Mayel.chats[storedChat] = (Mayel.chats[storedChat] || []).filter((m) => m.key?.id !== deletedId);
+        };
+
         Prince.ev.on("messages.upsert", async ({ messages = [] } = {}) => {
             console.log(`[ANTIEDIT] messages.upsert received count=${messages.length}`);
             for (const ms of messages) {
@@ -865,6 +917,18 @@ async function startPrince() {
                 console.log(
                     `[ANTIEDIT] upsert shape messageKeys=${Object.keys(msgBody || {}).join(",") || "none"} secretKeys=${Object.keys(secretBody || {}).join(",") || "none"} protocolType=${protocolBody?.type ?? "none"} hasEditedMessage=${Boolean(protocolBody?.editedMessage || msgBody?.editedMessage)}`
                 );
+                const mergedRevoke = ms?.messageStubType === 1
+                    || ms?.messageStubType === "1"
+                    || ms?.messageStubType === "REVOKE";
+                if (mergedRevoke) {
+                    await processDeleteProtocol({
+                        chatJid: ms?.key?.remoteJid || ms?.key?.remoteJidAlt,
+                        deletedId: ms?.key?.id,
+                        key: ms?.key,
+                        deletedByMessage: ms,
+                    });
+                    continue;
+                }
                 if (!ms?.message) continue;
 
                 const { key } = ms;
@@ -916,64 +980,12 @@ async function startPrince() {
 
                 if (isDeleteProtocol) {
                     const deleteKey = ms.message.protocolMessage.key || {};
-                    const deletedId = deleteKey.id;
-                    const chatJid = key.remoteJid;
-                    const deletedMsg = (Mayel.chats[chatJid] || []).find(
-                        (m) => m.key.id === deletedId,
-                    );
-                    if (!deletedMsg?.message) continue;
-
-                    const deleter =
-                        key.participantPn ||
-                        key.participant ||
-                        key.senderPn ||
-                        key.remoteJid;
-                    const deleterPushName = key.pushName || ms.pushName;
-
-                    if (deleter === botJid || deleter === botOwnerJid) continue;
-
-                    const isGroup = chatJid.endsWith("@g.us");
-                    // Per-group override (.antidelete on/off inside a group)
-                    // wins; otherwise fall back to the global mode. Both are
-                    // read from the database on every event, so they survive
-                    // reconnects and restarts.
-                    const groupOverride = isGroup
-                        ? String(getGroupSetting(chatJid, "ANTIDELETE", "") || "").toLowerCase()
-                        : "";
-                    let shouldExecute = false;
-                    if (groupOverride === "on") shouldExecute = true;
-                    else if (groupOverride === "off") shouldExecute = false;
-                    else {
-                        const mode = String(getSetting("ANTIDELETE", antiDelete)).toLowerCase();
-                        if (mode === "all") shouldExecute = true;
-                        else if (mode === "chat" && !isGroup) shouldExecute = true;
-                        else if (mode === "group" && isGroup) shouldExecute = true;
-                    }
-
-                    if (shouldExecute) {
-                        let groupName = "";
-                        if (isGroup) {
-                            try {
-                                const metadata = await Prince.groupMetadata(chatJid);
-                                groupName = metadata.subject;
-                            } catch (e) {}
-                        }
-                        
-                        await PrinceAntiDelete(
-                            Prince,
-                            { ...deletedMsg, groupName },
-                            key,
-                            deleter,
-                            deletedMsg.originalSender,
-                            botOwnerJid,
-                            deleterPushName,
-                            deletedMsg.originalPushName,
-                        );
-                    }
-
-                    Mayel.chats[chatJid] = Mayel.chats[chatJid].filter(
-                        (m) => m.key.id !== deletedId,
-                    );
+                    await processDeleteProtocol({
+                        chatJid: key.remoteJid || key.remoteJidAlt,
+                        deletedId: deleteKey.id,
+                        key,
+                        deletedByMessage: ms,
+                    });
                 }
               } catch (error) {
                 logger.error("Anti-delete/edit system error:", error);
@@ -988,6 +1000,17 @@ async function startPrince() {
             for (const u of batch) {
                 try {
                     const updateBody = u?.update?.message || u?.message || u?.update;
+                    const stubType = u?.update?.messageStubType;
+                    const isRevokeUpdate = stubType === 1 || stubType === "1" || stubType === "REVOKE";
+                    if (isRevokeUpdate) {
+                        await processDeleteProtocol({
+                            chatJid: u?.key?.remoteJid || u?.key?.remoteJidAlt,
+                            deletedId: u?.key?.id,
+                            key: u?.key,
+                            deletedByMessage: u,
+                        });
+                        continue;
+                    }
                     const secretBody = updateBody?.secretEncryptedMessage;
                     const protocolBody = updateBody?.protocolMessage;
                     console.log(
