@@ -64,6 +64,29 @@ const {
     resetWarnings
 } = require("./mayel");
 const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
+if (typeof PrinceAntiEdit !== "function" || typeof PrinceAutoReply !== "function") {
+    console.warn("[BOT] mayel/gmdFunctions2.js is out of date (PrinceAntiEdit or PrinceAutoReply is missing). Upload the matching file.");
+}
+
+// Picks which incoming messages the bot should handle.
+//  - "notify" is the normal live delivery.
+//  - "append" is normally history. Right after a (re)connect or a fresh pairing WhatsApp can
+//    also label live messages "append", so a message sent in the last 45 seconds by someone
+//    else is accepted as live too. Older history stays excluded, and dedupe prevents repeats.
+function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now()) {
+    if (type === "notify") return deduper.filterNotify(messages, type, now);
+    if (type !== "append") return [];
+    const reconnect = deduper.filterReconnectAppend(messages, reconnectWindow, now);
+    const already = new Set(reconnect);
+    const isFresh = (m) => {
+        const ts = m?.messageTimestamp;
+        const sec = typeof ts?.toNumber === "function" ? ts.toNumber() : Number(ts?.low ?? ts ?? 0);
+        const at = sec * 1000;
+        return at > 0 && now - at <= 45000 && at - now <= 30000;
+    };
+    const fresh = (messages || []).filter((m) => !already.has(m) && m?.message && !m.key?.fromMe && isFresh(m));
+    return [...reconnect, ...deduper.filterNotify(fresh, "notify", now)];
+}
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
 function getEditInfo(message) {
@@ -861,6 +884,15 @@ async function startPrince() {
         const handleStoredMessage = async (ms) => {
             try {
                 if (!ms?.message) return;
+                if (process.env.ANTIEDIT_DEBUG === "true" && (ms.message.protocolMessage || ms.message.editedMessage)) {
+                    console.log("[ANTIEDIT DEBUG] message", JSON.stringify({
+                        chat: ms.key?.remoteJid,
+                        fromMe: Boolean(ms.key?.fromMe),
+                        kinds: Object.keys(ms.message),
+                        protocolType: ms.message.protocolMessage?.type,
+                        protocolKeys: ms.message.protocolMessage ? Object.keys(ms.message.protocolMessage) : undefined,
+                    }));
+                }
 
                 const { key } = ms;
                 if (!key?.remoteJid) return;
@@ -930,6 +962,14 @@ async function startPrince() {
             for (const u of updates || []) {
                 try {
                     const key = u?.key;
+                    if (process.env.ANTIEDIT_DEBUG === "true" && u?.update?.message) {
+                        console.log("[ANTIEDIT DEBUG] update", JSON.stringify({
+                            chat: key?.remoteJid,
+                            fromMe: Boolean(key?.fromMe),
+                            updateKeys: Object.keys(u.update),
+                            messageKinds: Object.keys(u.update.message),
+                        }));
+                    }
                     // A deletion for everyone can also arrive as an update (stub type REVOKE = 1).
                     const stub = u?.update?.messageStubType;
                     if (key?.id && key.remoteJid && !key.fromMe && (stub === 1 || stub === "REVOKE")) {
@@ -1570,7 +1610,10 @@ async function startPrince() {
                     ).toLowerCase();
                     if (currentMode === "private" && !isSuperUser) {
                         // Private mode: ignore other people's commands silently (no reply).
-                        console.warn(`[COMMAND] Blocked private-mode command .${cmd} from ${sender || from}`);
+                        {
+                            const mask = (d) => (d ? "***" + String(d).slice(-4) : "none");
+                            console.warn(`[COMMAND] Blocked private-mode command .${cmd}. Sender ids: ${[...senderIds].map(mask).join(",") || "none"} | owner: ${mask(digitsOf(ownerNumber))} | bot: ${mask(digitsOf(botId))}. If the sender is you, the owner number does not match this WhatsApp account.`);
+                        }
                         return;
                     }
 
@@ -1896,12 +1939,16 @@ async function startPrince() {
             // Notify is the normal live path. During a reconnect only, accept
             // non-self append messages whose WhatsApp timestamps fall inside
             // the outage window; old history remains excluded.
-            const selected = type === "notify"
-                ? incomingMessageDeduplicator.filterNotify(messages, type)
-                : type === "append"
-                    ? incomingMessageDeduplicator.filterReconnectAppend(messages, reconnectAppendWindow)
-                    : [];
+            const selected = selectIncomingMessages(incomingMessageDeduplicator, messages, type, reconnectAppendWindow);
             console.log(`[INCOMING DIAG] accepted=${selected.length} filtered=${messages.length - selected.length}`);
+            if (type === "append" && selected.length < messages.length) {
+                const dropped = messages.filter((m) => !selected.includes(m)).slice(0, 3).map((m) => {
+                    const ts = m?.messageTimestamp;
+                    const sec = typeof ts?.toNumber === "function" ? ts.toNumber() : Number(ts?.low ?? ts ?? 0);
+                    return `fromMe=${Boolean(m?.key?.fromMe)} age=${sec ? Math.round(Date.now() / 1000 - sec) : "?"}s`;
+                });
+                console.log(`[INCOMING DIAG] dropped append messages: ${dropped.join("; ")}`);
+            }
             await Promise.all(selected.map(async message => {
                 const messageKinds = Object.keys(message?.message || {}).join(",") || "none";
                 console.log(`[INCOMING DIAG] dispatch start fromMe=${Boolean(message?.key?.fromMe)} messageKinds=${messageKinds}`);
@@ -1945,6 +1992,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
+                console.log(`[BOT] Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 pairingQrValue = null;
                 pairingCodeValue = null;
                 pairingCodeViewers.clear();
