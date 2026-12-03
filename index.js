@@ -709,6 +709,12 @@ async function startPrince() {
         // When someone edits a message, send the owner the text before and after.
         // Setting: ANTIEDIT = chat / group / all / off, with a per-group override.
         const handledEdits = new Map(); // "id|text" -> time, so one edit alerts only once
+        let lastEditNoteAt = 0;
+        const editNote = (text) => {
+            if (Date.now() - lastEditNoteAt < 5000) return;
+            lastEditNoteAt = Date.now();
+            console.log(`[ANTIEDIT] ${text}`);
+        };
         const processEdit = async ({ chatJid, originalId, newMessage, sender }) => {
             try {
                 if (!chatJid || !originalId || !newMessage || chatJid === "status@broadcast") return;
@@ -727,7 +733,8 @@ async function startPrince() {
                 handledEdits.set(dedupeKey, now);
 
                 // Keep the stored copy current so a second edit shows the previous version.
-                const stored = (Mayel.chats[chatJid] || []).find((m) => m.key.id === originalId);
+                // (findStoredMessage also finds it when the chat appears under another JID.)
+                const stored = findStoredMessage(chatJid, originalId)?.msg;
                 const oldMessage = stored?.message;
                 if (stored) stored.message = newMessage;
 
@@ -744,7 +751,10 @@ async function startPrince() {
                     else if (mode === "chat" && !isGroup) shouldExecute = true;
                     else if (mode === "group" && isGroup) shouldExecute = true;
                 }
-                if (!shouldExecute) return;
+                if (!shouldExecute) {
+                    editNote(`An edit was detected in ${chatJid} but anti-edit is OFF here. Use .antiedit all`);
+                    return;
+                }
                 if (sender === botJid || sender === botOwnerJid) return;
 
                 let groupName = "";
