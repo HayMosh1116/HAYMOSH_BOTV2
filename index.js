@@ -110,6 +110,7 @@ function releaseStuckEventBuffer(ev, state) {
     return false;
 }
 
+const SUPPORTED_SENDER = /@(s\.whatsapp\.net|lid|g\.us|broadcast|newsletter)$/;
 const ownSentIds = new Map(); // ids of messages this bot sent itself -> time
 function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now(), isOwnSent = (id) => ownSentIds.has(id)) {
     if (type === "notify") return deduper.filterNotify(messages, type, now);
@@ -627,6 +628,44 @@ async function startPrince() {
             Prince.ws.on("CB:status", ackStatusStanza);
         } catch (error) {
             console.warn("Could not register the status stanza handler:", error?.message || error);
+        }
+
+        // ---- Unsupported message senders ----
+        // On every connect WhatsApp includes messages from Meta AI (...@bot) and from hosted
+        // business numbers (...@hosted) in the backlog. The WhatsApp library cannot read those
+        // senders and throws "Unknown message type", which makes it stop processing the REST of
+        // the backlog: every later message stays held back and the bot looks online but never
+        // answers. Acknowledge those messages ourselves and keep them away from the library.
+        let skippedSenderLogged = false;
+        const ackedBlockedIds = new Set();
+        try {
+            const rawEmit = Prince.ws.emit.bind(Prince.ws);
+            Prince.ws.emit = (event, ...args) => {
+                if (typeof event === "string" && event.startsWith("CB:message")) {
+                    const node = args[0];
+                    const from = String(node?.attrs?.from || "");
+                    if (from && !SUPPORTED_SENDER.test(from)) {
+                        try {
+                            // The library announces one frame under several event names: ack it once.
+                            if (node.attrs.id && !ackedBlockedIds.has(node.attrs.id)) {
+                                ackedBlockedIds.add(node.attrs.id);
+                                if (ackedBlockedIds.size > 500) ackedBlockedIds.delete(ackedBlockedIds.values().next().value);
+                                const ack = { tag: "ack", attrs: { id: node.attrs.id, to: from, class: "message" } };
+                                if (node.attrs.participant) ack.attrs.participant = node.attrs.participant;
+                                Promise.resolve(thisPrince.sendNode(ack)).catch(() => {});
+                            }
+                        } catch (_) {}
+                        if (!skippedSenderLogged) {
+                            skippedSenderLogged = true;
+                            console.log(`[WA] Skipping messages from an unsupported sender type (@${from.split("@")[1] || "?"}) so they cannot block the rest of the backlog.`);
+                        }
+                        return true;
+                    }
+                }
+                return rawEmit(event, ...args);
+            };
+        } catch (error) {
+            console.warn("Could not install the unsupported-sender guard:", error?.message || error);
         }
 
         let devPingConnectionStatus = "connecting";
@@ -2042,7 +2081,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r10 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r11 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
