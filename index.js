@@ -73,6 +73,43 @@ if (typeof PrinceAntiEdit !== "function" || typeof PrinceAutoReply !== "function
 //  - "append" is normally history. Right after a (re)connect or a fresh pairing WhatsApp can
 //    also label live messages "append", so a message sent in the last 45 seconds is accepted
 //    as live too (the bot's own replies are excluded). Older history stays excluded, and dedupe prevents repeats.
+// WhatsApp library logger: prints each problem the library reports as ONE plain line with
+// the error text, so it can be copied from the hosting logs. Level comes from
+// BAILEYS_LOG_LEVEL (default "error"; "silent" turns it off).
+function createLibLogger() {
+    const level = process.env.BAILEYS_LOG_LEVEL || "error";
+    const names = { 10: "trace", 20: "debug", 30: "info", 40: "warn", 50: "error", 60: "fatal" };
+    const stream = {
+        write(line) {
+            try {
+                const o = JSON.parse(line);
+                const err = o.err || o.error || {};
+                const detail = [err.message, err.stack || o.trace || o.stack]
+                    .filter(Boolean).join(" | ").replace(/\s+/g, " ").slice(0, 1500);
+                console.log(`[WA-LIB ${names[o.level] || o.level}] ${o.msg || ""}${detail ? " :: " + detail : ""}`);
+            } catch (_) {
+                console.log(`[WA-LIB] ${String(line).slice(0, 600)}`);
+            }
+        },
+    };
+    return pino({ level }, stream);
+}
+
+// If WhatsApp events stay buffered for two health checks in a row (about a minute), release
+// them. The library normally does this itself right after connecting; when its start-up work
+// fails, held-back messages would otherwise never reach the bot.
+function releaseStuckEventBuffer(ev, state) {
+    const buffering = typeof ev?.isBuffering === "function" ? Boolean(ev.isBuffering()) : false;
+    state.ticks = buffering ? (state.ticks || 0) + 1 : 0;
+    state.buffering = buffering;
+    if (buffering && state.ticks >= 2 && typeof ev.flush === "function") {
+        state.ticks = 0;
+        try { ev.flush(true); } catch (_) {}
+        return true;
+    }
+    return false;
+}
+
 const ownSentIds = new Map(); // ids of messages this bot sent itself -> time
 function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now(), isOwnSent = (id) => ownSentIds.has(id)) {
     if (type === "notify") return deduper.filterNotify(messages, type, now);
@@ -505,7 +542,7 @@ async function startPrince() {
 
         const princeSock = {
             version,
-            logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || "silent" }),
+            logger: createLibLogger(),
             browser: ["HAYWHY_APEX", "safari", "1.0.0"],
             auth: {
                 creds: state.creds,
@@ -2005,7 +2042,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r9 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r10 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
@@ -2201,6 +2238,7 @@ async function startPrince() {
         const eventCounts = {};
         const frameCounts = {};
         let lastEventAt = Date.now();
+        const bufferState = { ticks: 0, buffering: false };
         // Raw stanza types WhatsApp sends us (message, receipt, notification, status, ack...).
         // Shows whether anything reaches the bot at all, even when no event fires.
         try {
@@ -2223,7 +2261,9 @@ async function startPrince() {
             const frameNames = Object.keys(frameCounts);
             const frameSummary = frameNames.length ? frameNames.map((n) => `${n}=${frameCounts[n]}`).join(" ") : "NONE";
             frameNames.forEach((n) => delete frameCounts[n]);
-            console.log(`[WA-HEALTH] events in the last minute: ${summary} | stanzas: ${frameSummary} | quiet for ${quietMin} min`);
+            const released = releaseStuckEventBuffer(Prince.ev, bufferState);
+            console.log(`[WA-HEALTH] events in the last minute: ${summary} | stanzas: ${frameSummary} | held back: ${bufferState.buffering ? "yes" : "no"} | quiet for ${quietMin} min`);
+            if (released) console.warn("[WA-HEALTH] WhatsApp events had been held back for over a minute; released them now.");
             if (DEAF_RESTART_MS && Date.now() - lastEventAt > DEAF_RESTART_MS) {
                 console.warn(`[WA-HEALTH] No WhatsApp events for ${quietMin} min; restarting the connection.`);
                 clearInterval(healthTimer);
