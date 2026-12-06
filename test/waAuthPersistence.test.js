@@ -27,13 +27,23 @@ function fakeCollection(seed = null, failWrite = false) {
       return structuredClone(doc);
     },
     async updateOne(filter, update, opts = {}) {
+      const matches = (d) => Object.entries(filter).every(([k, v]) => {
+        if (k === '_id') return d._id === v;
+        if (v && typeof v === 'object' && '$exists' in v) return (d[k] !== undefined) === v.$exists;
+        return d[k] === v;
+      });
+      let inserted = false;
       if (!doc) {
         if (!opts.upsert) return { matchedCount: 0 };
-        doc = { _id: filter._id };
+        doc = { _id: filter._id, ...structuredClone(update.$setOnInsert || {}) };
+        inserted = true;
+      } else if (!matches(doc)) {
+        return { matchedCount: 0 };
       }
       doc = { ...doc, ...structuredClone(update.$set || {}) };
+      for (const [k, n] of Object.entries(update.$inc || {})) doc[k] = Number(doc[k] || 0) + n;
       for (const k of Object.keys(update.$unset || {})) delete doc[k];
-      return { matchedCount: 1 };
+      return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
     },
     get doc() { return doc && structuredClone(doc); },
   };
@@ -195,6 +205,90 @@ test('reset clears local and database login once per token, then allows a fresh 
     // A different token wipes again.
     assert.equal(await nextBoot.reset('fresh-2'), true);
     assert.equal(collection.doc.payload, undefined);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function makePersistence(directory, collection) {
+  return createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+}
+
+test('login lease: a second copy waits, takes over after release, and expired leases are taken', async () => {
+  const dirA = tempDir(); const dirB = tempDir();
+  const collection = fakeCollection();
+  try {
+    const a = makePersistence(dirA, collection);
+    const b = makePersistence(dirB, collection);
+    assert.equal(await a.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
+    let waitedFor = null;
+    assert.equal(await b.acquireLease({ pollMs: 5, maxWaitMs: 30, onWait: (holder) => { waitedFor = holder; } }), false);
+    assert.ok(waitedFor, 'the waiting copy is told who holds the login');
+    await a.releaseLease();
+    assert.equal(await b.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
+    // b crashed without releasing: its lease expires and a can take over
+    await collection.updateOne({ _id: id }, { $set: { leaseUntil: new Date(Date.now() - 1000) } });
+    assert.equal(await a.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
+    await a.releaseLease();
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('login lease: two copies starting at the same moment, exactly one wins', async () => {
+  const dirA = tempDir(); const dirB = tempDir();
+  const collection = fakeCollection();
+  try {
+    const a = makePersistence(dirA, collection);
+    const b = makePersistence(dirB, collection);
+    const results = await Promise.all([a.acquireLease({ maxWaitMs: 0 }), b.acquireLease({ maxWaitMs: 0 })]);
+    assert.equal(results.filter(Boolean).length, 1);
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('a copy that was fenced takes over once the other writer has been silent, instead of staying locked out', async () => {
+  const firstDir = tempDir(); const secondDir = tempDir();
+  const collection = fakeCollection();
+  try {
+    await putCredentials(firstDir, { registered: true, source: 'first' });
+    const first = makePersistence(firstDir, collection);
+    await first.initialize();
+    await putCredentials(secondDir, { registered: true, source: 'second' });
+    const second = makePersistence(secondDir, collection);
+    await second.initialize();
+    // recent write by the other copy: stay out of its way
+    assert.equal(await first.persist(), false);
+    // the other copy went quiet a minute ago: take over
+    await collection.updateOne({ _id: id }, { $set: { updatedAt: new Date(Date.now() - 60 * 1000) } });
+    assert.equal(await first.persist(), true);
+    assert.equal(collection.doc.writerId, first.instanceId);
+    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
+    assert.equal(JSON.parse(Buffer.from(saved.entries['creds.json'], 'base64').toString()).source, 'first');
+  } finally {
+    fs.rmSync(firstDir, { recursive: true, force: true });
+    fs.rmSync(secondDir, { recursive: true, force: true });
+  }
+});
+
+test('flush saves the newest key writes before the process stops', async () => {
+  const directory = tempDir();
+  const collection = fakeCollection();
+  try {
+    await putCredentials(directory, { registered: true });
+    const persistence = makePersistence(directory, collection);
+    await persistence.initialize();
+    const before = collection.doc.revision;
+    const wrapped = persistence.wrapKeyStore({ async get() { return {}; }, async set(data) {
+      await fsp.mkdir(path.join(directory, 'keys'), { recursive: true });
+      await fsp.writeFile(path.join(directory, 'keys', 'pre-key-9.json'), JSON.stringify(data), { mode: 0o600 });
+    } }, () => true);
+    await wrapped.set({ 'pre-key': { 9: { private: 'x' } } });
+    await persistence.flush();
+    assert.ok(collection.doc.revision > before);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
