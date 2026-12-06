@@ -6,6 +6,8 @@ const { MongoClient } = require('mongodb');
 const FORMAT_VERSION = 1;
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const MARKER = '.wa-auth-db-revision';
+const FENCE_QUIET_MS = 45 * 1000; // another writer silent this long is treated as gone
+const LEASE_TTL_MS = 90 * 1000;
 
 function encryptionKey(value = process.env.WA_AUTH_ENCRYPTION_KEY) {
   const input = String(value || '').trim();
@@ -104,6 +106,9 @@ function createWaAuthPersistence(options = {}) {
   let queue = Promise.resolve();
   let revision = 0;
   let writerFenced = false;
+  const instanceId = crypto.randomUUID();
+  const hostLabel = String(process.env.RAILWAY_SERVICE_NAME || process.env.DYNO || process.env.HOSTNAME || require('os').hostname() || 'unknown').slice(0, 60);
+  let leaseTimer = null;
 
   async function getCollection() {
     if (!mongoUri) return null;
@@ -131,21 +136,34 @@ function createWaAuthPersistence(options = {}) {
   }
 
   async function persistNow(isCurrent = () => true) {
-    if (!mongoUri || writerFenced || !isCurrent()) return false;
+    if (!mongoUri || !isCurrent()) return false;
     const c = await getCollection();
     const entries = await readSnapshot(authDir);
     if (!Object.hasOwn(entries, 'creds.json')) return false;
     const payload = encrypt(Buffer.from(JSON.stringify({ format: FORMAT_VERSION, entries })), encryptionKey(options.encryptionKey));
     if (!isCurrent()) return false;
-    const result = await c.findOneAndUpdate(
+    const write = () => c.findOneAndUpdate(
       { _id: id, revision },
-      { $set: { payload, updatedAt: new Date() }, $inc: { revision: 1 } },
+      { $set: { payload, updatedAt: new Date(), writerId: instanceId }, $inc: { revision: 1 } },
       { returnDocument: 'after', includeResultMetadata: false },
     );
+    let result = await write();
     if (!result) {
-      writerFenced = true;
-      logger.error?.('[WA-AUTH] Snapshot write was fenced because the database revision advanced elsewhere; this process will not overwrite the newer session.');
-      return false;
+      // Someone else saved a newer revision. If they saved a moment ago they are still alive,
+      // so skip this attempt (never overwrite a live writer). If they have been silent for a
+      // while (an old deployment that stopped), take over instead of staying locked out
+      // forever, which would leave the next restart restoring a stale login.
+      const current = await c.findOne({ _id: id });
+      const lastWrite = current && current.updatedAt ? new Date(current.updatedAt).getTime() : 0;
+      const quiet = current && (current.writerId === instanceId || Date.now() - lastWrite > FENCE_QUIET_MS);
+      if (quiet) {
+        revision = Number(current.revision || 0);
+        result = await write();
+      }
+      if (!result) {
+        logger.error?.('[WA-AUTH] Skipped saving the login: another copy of the bot saved it a moment ago. Make sure only one copy runs.');
+        return false;
+      }
     }
     revision = Number(result.revision || revision + 1);
     await saveMarker(revision);
@@ -192,7 +210,73 @@ function createWaAuthPersistence(options = {}) {
       await fs.writeFile(markerFile, value, { mode: 0o600 });
     }
     revision = 0;
-    writerFenced = false;
+    return true;
+  }
+
+  // ---- login lease: only one copy of the bot may use a WhatsApp login at a time ----
+  // Two copies (an old deployment still running, the same bot on two hosts) make WhatsApp
+  // throw one of them off and leave a bot that looks online but never answers. The lease
+  // makes a second copy wait, and say so in its log, until the first one stops.
+  async function tryAcquireLease(ttlMs) {
+    const c = await getCollection();
+    await c.updateOne({ _id: id }, { $setOnInsert: { revision: 0, createdAt: new Date() } }, { upsert: true });
+    const doc = await c.findOne({ _id: id });
+    const now = Date.now();
+    const heldByOther = doc && doc.leaseOwner && doc.leaseOwner !== instanceId
+      && new Date(doc.leaseUntil || 0).getTime() > now;
+    if (heldByOther) return { ok: false, holder: doc.leaseHost || doc.leaseOwner };
+    const versionFilter = doc && doc.leaseVersion !== undefined
+      ? { leaseVersion: doc.leaseVersion }
+      : { leaseVersion: { $exists: false } };
+    const res = await c.updateOne(
+      { _id: id, ...versionFilter },
+      { $set: { leaseOwner: instanceId, leaseHost: hostLabel, leaseUntil: new Date(now + ttlMs) }, $inc: { leaseVersion: 1 } },
+    );
+    return res && res.matchedCount ? { ok: true } : { ok: false, holder: 'another copy' };
+  }
+
+  async function acquireLease({ ttlMs = LEASE_TTL_MS, pollMs = 5000, maxWaitMs = Infinity, onWait } = {}) {
+    if (!mongoUri) return true;
+    const started = Date.now();
+    let lastNotice = 0;
+    for (;;) {
+      const attempt = await tryAcquireLease(ttlMs);
+      if (attempt.ok) return true;
+      if (Date.now() - started >= maxWaitMs) return false;
+      if (Date.now() - lastNotice >= 15000) { lastNotice = Date.now(); onWait?.(attempt.holder); }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
+
+  function startLeaseRenewal({ intervalMs = 20000, ttlMs = LEASE_TTL_MS, onLost } = {}) {
+    if (!mongoUri) return;
+    if (leaseTimer) clearInterval(leaseTimer);
+    leaseTimer = setInterval(async () => {
+      try {
+        const c = await getCollection();
+        const res = await c.updateOne({ _id: id, leaseOwner: instanceId }, { $set: { leaseUntil: new Date(Date.now() + ttlMs) } });
+        if (!res || !res.matchedCount) onLost?.();
+      } catch (error) {
+        logger.warn?.('[WA-AUTH] Lease renewal failed (will retry):', error?.message || error);
+      }
+    }, intervalMs);
+    leaseTimer.unref?.();
+  }
+
+  async function releaseLease() {
+    if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
+    if (!mongoUri) return;
+    try {
+      const c = await getCollection();
+      await c.updateOne({ _id: id, leaseOwner: instanceId }, { $set: { leaseUntil: new Date(0) } });
+    } catch (_) { /* best effort */ }
+  }
+
+  // Save the newest login right now and wait for it (used when the process is stopping).
+  async function flush() {
+    if (!mongoUri) return false;
+    try { await schedulePersist(); } catch (_) { /* logged inside */ }
+    await queue;
     return true;
   }
 
@@ -272,13 +356,14 @@ function createWaAuthPersistence(options = {}) {
   }
 
   async function close() {
+    if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     await queue;
     if (client) await client.close().catch(() => {});
     client = null;
     collection = null;
   }
 
-  return { initialize, reset, persist: schedulePersist, wrapKeyStore, close, get revision() { return revision; } };
+  return { initialize, reset, flush, acquireLease, startLeaseRenewal, releaseLease, persist: schedulePersist, wrapKeyStore, close, get instanceId() { return instanceId; }, get revision() { return revision; } };
 }
 
 module.exports = { createWaAuthPersistence, encrypt, decrypt, encryptionKey, readSnapshot, writeSnapshot };
