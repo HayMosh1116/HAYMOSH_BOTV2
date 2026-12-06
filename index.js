@@ -178,6 +178,7 @@ const incomingMessageDeduplicator = createMessageDeduplicator();
 let reconnectAppendWindow = null;
 const { createWaAuthPersistence } = require("./mayel/waAuthPersistence");
 const cloudSync = require("./mayel/cloudSync");
+const persistenceConfigured = Boolean(process.env.MONGODB_URI || config.MONGODB_URI);
 const waAuthPersistence = createWaAuthPersistence({
     authDir: require("./mayel/authDir").authDir,
     id: cloudSync.botKey(),
@@ -2004,7 +2005,14 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r8 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r9 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                if (persistenceConfigured) {
+                    waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
+                        console.log(saved
+                            ? `[WA-AUTH] Login saved to the database (revision ${waAuthPersistence.revision}).`
+                            : "[WA-AUTH] The login could not be saved to the database right now; see the messages above.");
+                    }).catch(() => {});
+                }
                 pairingQrValue = null;
                 pairingCodeValue = null;
                 pairingCodeViewers.clear();
@@ -2402,8 +2410,16 @@ _We'll miss you!_`;
             connectionStableTimer = null;
             console.log("🛑 Shutdown signal — closing WhatsApp socket cleanly...");
             try { await Prince.end(); } catch (_) {}
+            // Save the newest login and hand the lease over before the process exits, so the
+            // next deployment starts from exactly this state.
+            try {
+                await Promise.race([
+                    (async () => { await waAuthPersistence.flush(); await waAuthPersistence.releaseLease(); })(),
+                    new Promise((resolve) => setTimeout(resolve, 4000)),
+                ]);
+            } catch (_) {}
             if (store) store.destroy();
-            setTimeout(() => process.exit(0), 2000);
+            setTimeout(() => process.exit(0), 500);
         };
 
         if (!shutdownHandlersRegistered) {
@@ -2459,6 +2475,25 @@ setTimeout(async () => {
         console.error("WhatsApp auth initialization failed; check WA_AUTH_DIR and SESSION_ID if configured:", error?.message || error);
         return;
     }
+    // Persistent login: one copy at a time. A second copy of the bot (an old deployment,
+    // another hosting platform) waits here instead of fighting the first one for the login.
+    // WA_LEASE=off disables this check.
+    if (persistenceConfigured && String(process.env.WA_LEASE || "").toLowerCase() !== "off") {
+        try {
+            await waAuthPersistence.acquireLease({
+                onWait: (holder) => console.log(`[WA-AUTH] Another copy of this bot (${holder}) is already using this WhatsApp login. Stop it, or wait: this copy starts when it stops.`),
+            });
+            waAuthPersistence.startLeaseRenewal({
+                onLost: () => {
+                    console.error("[WA-AUTH] Another copy took over this WhatsApp login. Stopping this copy so two bots do not fight over one login.");
+                    process.exit(1);
+                },
+            });
+            console.log("[WA-AUTH] Login lease acquired: this is the only copy using this WhatsApp login.");
+        } catch (error) {
+            console.error("[WA-AUTH] Login lease check unavailable, continuing without it:", error?.message || error);
+        }
+    }
     try {
         // RESET_WA_SESSION=<any text>: one-time clean slate. Clears the saved WhatsApp login
         // (local files and the database copy) so the bot can be paired again. It runs once
@@ -2479,9 +2514,14 @@ setTimeout(async () => {
         console.error("[WA-AUTH] Encrypted database restore unavailable:", error?.message || error);
         if (!localCredsExist) {
             console.error("[WA-AUTH] No local auth copy is available; refusing to start a new pairing session.");
+            console.error("[WA-AUTH] To keep the WhatsApp login across redeploys and hosts, set the SAME MONGODB_URI, MONGODB_DB, OWNER_NUMBER and WA_AUTH_ENCRYPTION_KEY on every host.");
+            console.error("[WA-AUTH] Create a key once with:  node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"  and never change it afterwards.");
             return;
         }
         console.warn("[WA-AUTH] Continuing with the preserved local auth copy; no database restore was applied.");
+    }
+    if (!persistenceConfigured) {
+        console.warn("[WA-AUTH] WARNING: MONGODB_URI is not set. The WhatsApp login is stored only on this host's disk and is LOST on every redeploy or restart on hosts without a persistent volume. Set MONGODB_URI and WA_AUTH_ENCRYPTION_KEY.");
     }
     try { await cloudSync.restore(require("./mayel/gmdSudoUtil").db); } catch (e) { console.error("[CLOUD]", e.message); }
     startPrince().catch((err) => {
