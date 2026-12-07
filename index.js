@@ -63,7 +63,7 @@ const {
     getUserWarnings,
     resetWarnings
 } = require("./mayel");
-const { PrinceAntiEdit, PrinceAutoReply } = require("./mayel/gmdFunctions2");
+const { PrinceAntiEdit, PrinceAutoReply, flushAutoReplyState } = require("./mayel/gmdFunctions2");
 if (typeof PrinceAntiEdit !== "function" || typeof PrinceAutoReply !== "function") {
     console.warn("[BOT] mayel/gmdFunctions2.js is out of date (PrinceAntiEdit or PrinceAutoReply is missing). Upload the matching file.");
 }
@@ -1118,9 +1118,11 @@ async function startPrince() {
             // Auto reply: fixed answer to private messages (.setautoreply on / .setautoreplymsg)
             PrinceAutoReply(Prince, {
                 getSetting,
+                setSetting,
                 config,
                 getPrefix: () => process.env.PREFIX || getSetting("PREFIX", botPrefix),
             });
+            global.PRINCE_AUTOREPLY_ACTIVE = true;
 
             // View Once Auto-Forward: reply "lol" or "wow" to a view-once image/video
             PrinceViewOnce(Prince);
@@ -2081,7 +2083,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r11 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r12 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
@@ -2493,7 +2495,13 @@ _We'll miss you!_`;
             // next deployment starts from exactly this state.
             try {
                 await Promise.race([
-                    (async () => { await waAuthPersistence.flush(); await waAuthPersistence.releaseLease(); })(),
+                    (async () => {
+                        // Save the auto-reply memory and push the settings online before stopping.
+                        try { if (typeof flushAutoReplyState === "function") flushAutoReplyState(); } catch (_) {}
+                        try { await require("./mayel/cloudSync").pushNow(); } catch (_) {}
+                        await waAuthPersistence.flush();
+                        await waAuthPersistence.releaseLease();
+                    })(),
                     new Promise((resolve) => setTimeout(resolve, 4000)),
                 ]);
             } catch (_) {}
