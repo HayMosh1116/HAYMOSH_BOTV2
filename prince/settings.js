@@ -228,6 +228,9 @@ gmd(
       setSetting("AUTO_REPLY", value);
       await react("✅");
       await reply(`✅ Auto reply set to: *${formatBoolDisplay(value)}*`);
+      if (value === "true" && !global.PRINCE_AUTOREPLY_ACTIVE) {
+        await reply("⚠️ The auto reply engine is not running on this bot: its index.js and mayel/gmdFunctions2.js are out of date. Update both files, then redeploy.");
+      }
     } catch (error) {
       await reply(`❌ Error: ${error.message}`);
     }
