@@ -295,7 +295,59 @@ const PrinceAntiEdit = async (Prince, info) => {
 //   - only fresh messages (nothing that was delivered late after a reconnect)
 //   - never a chat the owner has written in recently (an ongoing conversation)
 //   - never a command, and at most one reply per person per cooldown (default 6 hours)
-function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
+//
+// Memory: who was answered and when (and where the owner wrote) is kept in ONE state shared
+// by every connection of this process and saved in the bot's settings database
+// ("AUTO_REPLY_STATE"). That database is restored from the online database on every start,
+// so reconnects, redeploys and moving to another host never reset the cooldown.
+const autoReplyState = { loaded: false, replied: {}, owner: {}, timer: null, setSetting: null };
+
+function loadAutoReplyState(getSetting) {
+    if (autoReplyState.loaded) return autoReplyState;
+    autoReplyState.loaded = true;
+    try {
+        const raw = JSON.parse(String(getSetting("AUTO_REPLY_STATE", "{}") || "{}"));
+        if (raw && typeof raw.replied === "object" && raw.replied) autoReplyState.replied = raw.replied;
+        if (raw && typeof raw.owner === "object" && raw.owner) autoReplyState.owner = raw.owner;
+    } catch (_) { /* start empty */ }
+    return autoReplyState;
+}
+
+function pruneAutoReplyState(now = Date.now()) {
+    const trim = (table, maxAgeMs, cap) => Object.fromEntries(
+        Object.entries(table)
+            .filter(([, t]) => Number(t) > 0 && now - Number(t) < maxAgeMs)
+            .sort((x, y) => Number(y[1]) - Number(x[1]))
+            .slice(0, cap),
+    );
+    autoReplyState.replied = trim(autoReplyState.replied, 14 * 24 * 3600000, 3000);
+    autoReplyState.owner = trim(autoReplyState.owner, 3 * 24 * 3600000, 1000);
+}
+
+function saveAutoReplyStateNow() {
+    if (autoReplyState.timer) { clearTimeout(autoReplyState.timer); autoReplyState.timer = null; }
+    if (!autoReplyState.loaded || typeof autoReplyState.setSetting !== "function") return false;
+    pruneAutoReplyState();
+    return autoReplyState.setSetting(
+        "AUTO_REPLY_STATE",
+        JSON.stringify({ replied: autoReplyState.replied, owner: autoReplyState.owner }),
+    );
+}
+
+function saveAutoReplyStateSoon() {
+    if (autoReplyState.timer) return;
+    autoReplyState.timer = setTimeout(() => { autoReplyState.timer = null; saveAutoReplyStateNow(); }, 1500);
+    if (autoReplyState.timer.unref) autoReplyState.timer.unref();
+}
+
+// Called when the process stops, so the newest state is saved before the next deployment.
+function flushAutoReplyState() {
+    return saveAutoReplyStateNow();
+}
+
+function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) {
+    if (typeof setSetting === "function") autoReplyState.setSetting = setSetting;
+    const state = loadAutoReplyState(getSetting);
     const VISIBLE_TYPES = [
         "conversation", "extendedTextMessage", "imageMessage", "videoMessage", "audioMessage",
         "documentMessage", "documentWithCaptionMessage", "stickerMessage", "contactMessage",
@@ -305,16 +357,18 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
     ];
     const revoked = new Map(); // ids of messages the sender deleted for everyone -> time
     const pending = new Set(); // chats with a reply already scheduled
+    const autoSentIds = new Set(); // ids of our own auto replies (they are not the owner writing)
     const markRevoked = (id) => {
         if (!id) return;
         const now = Date.now();
         for (const [k, t] of revoked) if (now - t > 10 * 60 * 1000) revoked.delete(k);
         revoked.set(id, now);
     };
-    const lastReply = new Map(); // sender jid -> time of the last auto reply
-    const lastOwnerMessage = new Map(); // chat jid -> time the owner last wrote there
     const isPrivateChat = (jid) => /@(s\.whatsapp\.net|lid)$/.test(String(jid || ""));
     const on = (v) => ["true", "on"].includes(String(v).toLowerCase());
+    const lastOf = (table, keys) => Math.max(0, ...keys.map((k) => Number(table[k] || 0)));
+    const cooldownMs = () => Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6) * 3600000;
+    const activeMs = () => Math.max(0, Number(getSetting("AUTO_REPLY_ACTIVE_HOURS", "24")) || 0) * 3600000;
 
     Prince.ev.on("messages.upsert", async ({ messages, type }) => {
         for (const m of messages || []) {
@@ -330,12 +384,19 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                 if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage) continue;
                 if (m.messageStubType) continue; // system events are not conversations
 
+                // The same person can appear under a phone-number JID and a LID: use both.
+                const keys = [jid, m.key.remoteJidAlt].filter((k) => typeof k === "string" && k);
+
                 // Remember when the owner writes in a chat: that conversation is not new.
                 if (m.key.fromMe) {
-                    lastOwnerMessage.set(jid, Date.now());
+                    if (autoSentIds.has(m.key.id)) continue;
+                    for (const k of keys) state.owner[k] = Date.now();
+                    saveAutoReplyStateSoon();
                     continue;
                 }
-                if (type !== "notify") continue;
+                // Right after a reconnect or a new pairing WhatsApp can label live messages as
+                // history ("append"); the freshness check below keeps real history out.
+                if (type !== "notify" && type !== "append") continue;
                 if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) continue;
                 // The AI chatbot already answers every message; do not double reply.
                 if (["true", "on", "audio"].includes(String(getSetting("CHATBOT", config.CHATBOT || "false")).toLowerCase())) continue;
@@ -356,11 +417,8 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                 if (prefix && body.trim().startsWith(prefix)) continue; // a command, not a chat
 
                 const now = Date.now();
-                const activeHours = Math.max(0, Number(getSetting("AUTO_REPLY_ACTIVE_HOURS", "24")) || 0);
-                if (now - (lastOwnerMessage.get(jid) || 0) < activeHours * 3600000) continue;
-
-                const hours = Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6);
-                if (now - (lastReply.get(jid) || 0) < hours * 3600000) continue;
+                if (now - lastOf(state.owner, keys) < activeMs()) continue;
+                if (now - lastOf(state.replied, keys) < cooldownMs()) continue;
                 if (pending.has(jid) || revoked.has(m.key.id)) continue;
                 pending.add(jid);
 
@@ -374,13 +432,23 @@ function PrinceAutoReply(Prince, { getSetting, config, getPrefix }) {
                             console.log(`[AUTOREPLY] Skipped ${jid}: they deleted their message before the reply.`);
                             return;
                         }
-                        // Re-check: the owner may have switched it off or answered in the meantime.
+                        // Re-check: the owner may have switched it off, answered in the meantime,
+                        // or another connection of this bot may already have answered.
                         if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
-                        if (Date.now() - (lastOwnerMessage.get(jid) || 0) < activeHours * 3600000) return;
-                        lastReply.set(jid, Date.now());
+                        const t = Date.now();
+                        if (t - lastOf(state.owner, keys) < activeMs()) return;
+                        if (t - lastOf(state.replied, keys) < cooldownMs()) return;
+
+                        // Record the answer BEFORE sending, and save it right away.
+                        for (const k of keys) state.replied[k] = t;
+                        saveAutoReplyStateNow();
+
                         const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
                         const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
-                        await Prince.sendMessage(jid, { text }, { quoted: m });
+                        const autoId = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
+                        autoSentIds.add(autoId);
+                        if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
+                        await Prince.sendMessage(jid, { text }, { quoted: m, messageId: autoId });
                         const at = new Date((Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0)) * 1000).toISOString().slice(11, 19);
                         console.log(`[AUTOREPLY] Replied to ${jid} (name: ${m.pushName || "unknown"}) after their ${trigger}, message id ${triggerId}, sent at ${at} UTC`);
                     } catch (e) {
@@ -613,6 +681,6 @@ async function handlePlainReveal(Prince, ms) {
 
 module.exports = {
     logger, emojis, PrinceAutoReact, PrinceTechApi, PrinceApiKey, PrinceAntiLink,
-    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
+    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
     PrinceAnticall, PrinceViewOnce, getViewOnceContent,
 };
