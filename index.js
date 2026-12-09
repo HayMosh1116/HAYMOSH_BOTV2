@@ -117,6 +117,18 @@ function createLibLogger() {
 // If WhatsApp events stay buffered for two health checks in a row (about a minute), release
 // them. The library normally does this itself right after connecting; when its start-up work
 // fails, held-back messages would otherwise never reach the bot.
+// Quick check (every few seconds): if events have been held back for `thresholdMs` in a row,
+// release them. Returns true when a release was forced.
+function checkHeldEvents(ev, state, now, thresholdMs) {
+    const buffering = typeof ev?.isBuffering === "function" ? Boolean(ev.isBuffering()) : false;
+    if (!buffering) { state.since = 0; return false; }
+    if (!state.since) { state.since = now; return false; }
+    if (now - state.since < thresholdMs) return false;
+    state.since = 0;
+    try { if (typeof ev.flush === "function") ev.flush(true); } catch (_) {}
+    return true;
+}
+
 function releaseStuckEventBuffer(ev, state) {
     const buffering = typeof ev?.isBuffering === "function" ? Boolean(ev.isBuffering()) : false;
     state.ticks = buffering ? (state.ticks || 0) + 1 : 0;
@@ -130,6 +142,23 @@ function releaseStuckEventBuffer(ev, state) {
 }
 
 const SUPPORTED_SENDER = /@(s\.whatsapp\.net|lid|g\.us|broadcast|newsletter)$/;
+// Event loop lag: shows when the bot itself is too busy (CPU or disk overloaded) to react quickly.
+let loopLagMax = 0;
+{
+    let last = Date.now();
+    let lastLagLog = 0;
+    const lagTimer = setInterval(() => {
+        const now = Date.now();
+        const lag = Math.max(0, now - last - 1000);
+        last = now;
+        if (lag > loopLagMax) loopLagMax = lag;
+        if (lag > 1500 && now - lastLagLog > 10000) {
+            lastLagLog = now;
+            console.log(`[PERF] The bot was too busy to react for ${lag} ms (CPU or disk is overloaded).`);
+        }
+    }, 1000);
+    if (lagTimer.unref) lagTimer.unref();
+}
 const ownSentIds = new Map(); // ids of messages this bot sent itself -> time
 function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now(), isOwnSent = (id) => ownSentIds.has(id)) {
     if (type === "notify") return deduper.filterNotify(messages, type, now);
@@ -2059,12 +2088,22 @@ async function startPrince() {
                 });
                 console.log(`[INCOMING DIAG] dropped append messages: ${dropped.join("; ")}`);
             }
+            const receivedAtMs = Date.now();
             await Promise.all(selected.map(async message => {
                 const messageKinds = Object.keys(message?.message || {}).join(",") || "none";
+                const sentTs = message?.messageTimestamp;
+                const sentAtMs = (typeof sentTs?.toNumber === "function" ? sentTs.toNumber() : Number(sentTs?.low ?? sentTs ?? 0)) * 1000;
+                const dispatchStartedMs = Date.now();
                 console.log(`[INCOMING DIAG] dispatch start fromMe=${Boolean(message?.key?.fromMe)} messageKinds=${messageKinds}`);
                 try {
                     await processCommandMessage(message, performance.now());
                     console.log("[INCOMING DIAG] dispatch completed");
+                    // Where did the time go? Late delivery by WhatsApp, or slow handling here.
+                    const tookMs = Date.now() - dispatchStartedMs;
+                    const lagMs = sentAtMs ? receivedAtMs - sentAtMs : 0;
+                    if (tookMs > 3000 || (lagMs > 8000 && lagMs < 120000)) {
+                        console.log(`[PERF] a message reached the bot ${lagMs > 0 ? Math.round(lagMs / 1000) : "?"}s after it was sent; the bot spent ${(tookMs / 1000).toFixed(1)}s handling it`);
+                    }
                 } catch (error) {
                     console.error("[INCOMING DIAG] dispatch failed:", error?.stack || error);
                 }
@@ -2102,7 +2141,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r13 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r15 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
@@ -2322,7 +2361,8 @@ async function startPrince() {
             const frameSummary = frameNames.length ? frameNames.map((n) => `${n}=${frameCounts[n]}`).join(" ") : "NONE";
             frameNames.forEach((n) => delete frameCounts[n]);
             const released = releaseStuckEventBuffer(Prince.ev, bufferState);
-            console.log(`[WA-HEALTH] events in the last minute: ${summary} | stanzas: ${frameSummary} | held back: ${bufferState.buffering ? "yes" : "no"} | quiet for ${quietMin} min`);
+            console.log(`[WA-HEALTH] events in the last minute: ${summary} | stanzas: ${frameSummary} | held back: ${bufferState.buffering ? "yes" : "no"} | busiest moment: ${loopLagMax} ms | quiet for ${quietMin} min`);
+            loopLagMax = 0;
             if (released) console.warn("[WA-HEALTH] WhatsApp events had been held back for over a minute; released them now.");
             if (DEAF_RESTART_MS && Date.now() - lastEventAt > DEAF_RESTART_MS) {
                 console.warn(`[WA-HEALTH] No WhatsApp events for ${quietMin} min; restarting the connection.`);
@@ -2338,6 +2378,18 @@ async function startPrince() {
             }
         }, 60000);
         healthTimer.unref?.();
+        // Faster safety release: right after connecting, held-back messages (including your
+        // commands) should not wait for the once-a-minute check above.
+        const heldSeconds = Math.max(10, Number(process.env.RELEASE_HELD_EVENTS_SECONDS || 30) || 30);
+        const heldState = { since: 0 };
+        const heldTimer = setInterval(() => {
+            if (Prince !== thisPrince) { clearInterval(heldTimer); return; }
+            if (!whatsappConnected) { heldState.since = 0; return; }
+            if (checkHeldEvents(Prince.ev, heldState, Date.now(), heldSeconds * 1000)) {
+                console.warn(`[WA-HEALTH] WhatsApp events were held back for ${heldSeconds} seconds; released them now.`);
+            }
+        }, 5000);
+        heldTimer.unref?.();
 
         if (String(config.PAIRING_NUMBER || "").trim() && !normalizePairingNumber(config.PAIRING_NUMBER)) {
             console.warn("PAIRING_NUMBER is invalid; QR login remains available. Use 6–15 international digits.");
