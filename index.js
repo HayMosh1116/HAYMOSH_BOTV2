@@ -79,11 +79,30 @@ if (typeof PrinceAntiEdit !== "function" || typeof PrinceAutoReply !== "function
 function createLibLogger() {
     const level = process.env.BAILEYS_LOG_LEVEL || "error";
     const names = { 10: "trace", 20: "debug", 30: "info", 40: "warn", 50: "error", 60: "fatal" };
+    // The same problem can repeat dozens of times (for example group messages that cannot be
+    // decrypted yet after a new pairing). Print the first few of each kind per minute, then
+    // one summary line, so real errors stay visible.
+    const seen = new Map(); // problem -> { printed, hidden, start }
+    const summarize = () => {
+        const now = Date.now();
+        for (const [key, e] of seen) {
+            if (now - e.start < 60000) continue;
+            if (e.hidden > 0) console.log(`[WA-LIB] ${e.hidden} more of: ${key} (repeated in the last minute)`);
+            seen.delete(key);
+        }
+    };
+    const timer = setInterval(summarize, 30000);
+    if (timer.unref) timer.unref();
     const stream = {
         write(line) {
             try {
                 const o = JSON.parse(line);
                 const err = o.err || o.error || {};
+                const key = `${o.msg || ""} :: ${err.message || ""}`.slice(0, 160);
+                const entry = seen.get(key) || { printed: 0, hidden: 0, start: Date.now() };
+                seen.set(key, entry);
+                if (entry.printed >= 2) { entry.hidden += 1; return; }
+                entry.printed += 1;
                 const detail = [err.message, err.stack || o.trace || o.stack]
                     .filter(Boolean).join(" | ").replace(/\s+/g, " ").slice(0, 1500);
                 console.log(`[WA-LIB ${names[o.level] || o.level}] ${o.msg || ""}${detail ? " :: " + detail : ""}`);
@@ -2083,7 +2102,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r12 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r13 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
