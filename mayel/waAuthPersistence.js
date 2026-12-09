@@ -167,6 +167,7 @@ function createWaAuthPersistence(options = {}) {
     }
     revision = Number(result.revision || revision + 1);
     await saveMarker(revision);
+    if (revision % 200 === 0) logger.log?.(`[WA-AUTH] Snapshot saved to the database (revision ${revision}, ${Object.keys(entries).length} files).`);
     return true;
   }
 
@@ -302,6 +303,7 @@ function createWaAuthPersistence(options = {}) {
         logger.log?.('[WA-AUTH] Existing local Baileys session imported into encrypted database storage.');
         return { mode: 'local-imported', revision };
       }
+      logger.log?.('[WA-AUTH] No stored login and no local session: waiting for a fresh pairing.');
       return { mode: 'empty', revision: 0 };
     }
 
@@ -313,7 +315,10 @@ function createWaAuthPersistence(options = {}) {
         logger.log?.('[WA-AUTH] Existing local Baileys session imported into encrypted database storage.');
         return { mode: 'local-imported', revision };
       }
-      if (Number(doc.revision || 0) === 0) return { mode: 'empty', revision: 0 };
+      if (Number(doc.revision || 0) === 0) {
+        logger.log?.('[WA-AUTH] No stored login and no local session: waiting for a fresh pairing.');
+        return { mode: 'empty', revision: 0 };
+      }
       throw new Error('The stored WhatsApp auth record has no encrypted snapshot.');
     }
 
@@ -328,6 +333,7 @@ function createWaAuthPersistence(options = {}) {
       return { mode: 'local-imported', revision };
     }
 
+    logger.log?.(`[WA-AUTH] Database snapshot revision ${doc.revision}, last written ${doc.updatedAt ? new Date(doc.updatedAt).toISOString() : 'unknown'} by ${doc.writerId || 'unknown'}; local revision ${marker === null ? 'none' : marker}.`);
     const decrypted = JSON.parse(decrypt(doc.payload, key).toString('utf8'));
     if (decrypted.format !== FORMAT_VERSION || !decrypted.entries || typeof decrypted.entries !== 'object') throw new Error('Invalid encrypted WhatsApp auth snapshot payload.');
     const remoteRevision = Number(doc.revision || 0);
@@ -339,6 +345,7 @@ function createWaAuthPersistence(options = {}) {
       return { mode: 'database-restored', revision };
     }
     revision = marker;
+    logger.log?.(`[WA-AUTH] Kept local auth files (local revision ${marker}, database revision ${remoteRevision}).`);
     await schedulePersist();
     return { mode: 'local-newer', revision };
   }
