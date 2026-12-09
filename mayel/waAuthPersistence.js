@@ -1,16 +1,13 @@
 const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
-const { MongoClient, GridFSBucket, ObjectId } = require('mongodb');
+const { MongoClient } = require('mongodb');
 
 const FORMAT_VERSION = 1;
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const MARKER = '.wa-auth-db-revision';
 const FENCE_QUIET_MS = 45 * 1000; // another writer silent this long is treated as gone
 const LEASE_TTL_MS = 90 * 1000;
-// MongoDB documents are capped at 16 MB. Snapshots bigger than this are stored in GridFS
-// and the document only keeps a reference to them.
-const INLINE_LIMIT_BYTES = 8 * 1024 * 1024;
 
 function encryptionKey(value = process.env.WA_AUTH_ENCRYPTION_KEY) {
   const input = String(value || '').trim();
@@ -104,17 +101,21 @@ function createWaAuthPersistence(options = {}) {
   const dbName = String(options.dbName || process.env.MONGODB_DB || 'haymosh_bot');
   const id = String(options.id || 'bot_default');
   const logger = options.logger || console;
-  const inlineLimit = Number.isFinite(options.inlineLimitBytes) ? options.inlineLimitBytes : INLINE_LIMIT_BYTES;
   let client;
   let collection;
   let queue = Promise.resolve();
   let revision = 0;
   let writerFenced = false;
-  let knownPayloadRef; // GridFS file holding the snapshot this process last saw or wrote
   const instanceId = crypto.randomUUID();
   const hostLabel = String(process.env.RAILWAY_SERVICE_NAME || process.env.DYNO || process.env.HOSTNAME || require('os').hostname() || 'unknown').slice(0, 60);
   let leaseTimer = null;
-  let persistRequested = false;
+  // A snapshot re-reads, encrypts and uploads EVERY saved login file, and WhatsApp updates keys
+  // many times a minute. Doing that after every key write keeps the bot's CPU and disk busy and
+  // slows its replies, so key-driven snapshots run at most once per interval (the newest state
+  // is always saved on the next run, at shutdown, and whenever credentials change).
+  const SNAPSHOT_INTERVAL_MS = Math.max(0, Number(process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS || 20) * 1000);
+  let lastKeySnapshotAt = 0;
+  let trailing = null;
 
   async function getCollection() {
     if (!mongoUri) return null;
@@ -125,39 +126,6 @@ function createWaAuthPersistence(options = {}) {
       collection = client.db(dbName).collection('whatsapp_auth_sessions');
     }
     return collection;
-  }
-
-  function getBlobStore() {
-    if (options.blobStore) return options.blobStore;
-    if (!client) throw new Error('Database client is not connected; cannot use large snapshot storage.');
-    const bucket = new GridFSBucket(client.db(dbName), { bucketName: 'whatsapp_auth_snapshots' });
-    return {
-      put: (name, data) => new Promise((resolve, reject) => {
-        const upload = bucket.openUploadStream(name);
-        upload.once('error', reject);
-        upload.once('finish', () => resolve(upload.id));
-        upload.end(data);
-      }),
-      get: async (ref) => {
-        const chunks = [];
-        for await (const chunk of bucket.openDownloadStream(new ObjectId(String(ref)))) chunks.push(chunk);
-        return Buffer.concat(chunks);
-      },
-      delete: (ref) => bucket.delete(new ObjectId(String(ref))).catch(() => {}),
-    };
-  }
-
-  async function deleteBlobQuietly(ref) {
-    if (ref === undefined || ref === null) return;
-    try { await getBlobStore().delete(ref); } catch (_) { /* best effort */ }
-  }
-
-  async function readStoredPayload(doc) {
-    if (doc.payloadRef !== undefined && doc.payloadRef !== null) {
-      const data = await getBlobStore().get(doc.payloadRef);
-      return JSON.parse(data.toString('utf8'));
-    }
-    return doc.payload;
   }
 
   async function localRevision() {
@@ -181,27 +149,12 @@ function createWaAuthPersistence(options = {}) {
     if (!Object.hasOwn(entries, 'creds.json')) return false;
     const payload = encrypt(Buffer.from(JSON.stringify({ format: FORMAT_VERSION, entries })), encryptionKey(options.encryptionKey));
     if (!isCurrent()) return false;
-    const serialized = JSON.stringify(payload);
-    const large = Buffer.byteLength(serialized) > inlineLimit;
-    let payloadRef;
-    if (large) {
-      payloadRef = await getBlobStore().put(`${id}-${Date.now()}-${instanceId}`, Buffer.from(serialized));
-    }
     const write = () => c.findOneAndUpdate(
       { _id: id, revision },
-      large
-        ? { $set: { payloadRef, updatedAt: new Date(), writerId: instanceId }, $unset: { payload: '' }, $inc: { revision: 1 } }
-        : { $set: { payload, updatedAt: new Date(), writerId: instanceId }, $unset: { payloadRef: '' }, $inc: { revision: 1 } },
+      { $set: { payload, updatedAt: new Date(), writerId: instanceId }, $inc: { revision: 1 } },
       { returnDocument: 'after', includeResultMetadata: false },
     );
-    const previousRef = knownPayloadRef;
-    let result;
-    try {
-      result = await write();
-    } catch (error) {
-      if (large) await deleteBlobQuietly(payloadRef);
-      throw error;
-    }
+    let result = await write();
     if (!result) {
       // Someone else saved a newer revision. If they saved a moment ago they are still alive,
       // so skip this attempt (never overwrite a live writer). If they have been silent for a
@@ -215,43 +168,21 @@ function createWaAuthPersistence(options = {}) {
         result = await write();
       }
       if (!result) {
-        if (large) await deleteBlobQuietly(payloadRef);
         logger.error?.('[WA-AUTH] Skipped saving the login: another copy of the bot saved it a moment ago. Make sure only one copy runs.');
         return false;
       }
     }
-    knownPayloadRef = large ? payloadRef : undefined;
-    // The new snapshot is committed; the one it replaced in large-snapshot storage is garbage.
-    if (previousRef !== undefined && previousRef !== null && String(previousRef) !== String(payloadRef)) await deleteBlobQuietly(previousRef);
-    if (large && revision % 200 === 0) logger.log?.('[WA-AUTH] Snapshot is stored in large-snapshot storage.');
     revision = Number(result.revision || revision + 1);
     await saveMarker(revision);
-    if (revision % 200 === 0) logger.log?.(`[WA-AUTH] Snapshot saved to the database (revision ${revision}, ${Object.keys(entries).length} files).`);
     return true;
   }
 
   let pendingPersist = null;
   function schedulePersist(isCurrent = () => true) {
     if (!mongoUri) return Promise.resolve(false);
-    // Coalesce bursts, but never lose an update that arrives while a snapshot is
-    // already running. Signal key files change frequently during message decrypts;
-    // without this dirty flag, a key update could be written locally after the
-    // snapshot read and remain absent from Mongo until the next unrelated update.
-    persistRequested = true;
+    // Coalesce bursts: a run that has not started yet will snapshot the newest files anyway.
     if (pendingPersist) return pendingPersist;
-    const next = queue.then(async () => {
-      let result = false;
-      try {
-        do {
-          persistRequested = false;
-          result = await persistNow(isCurrent);
-        } while (persistRequested && !writerFenced);
-        return result;
-      } finally {
-        // Allow a later key update to retry after a transient database failure.
-        pendingPersist = null;
-      }
-    });
+    const next = queue.then(() => { pendingPersist = null; return persistNow(isCurrent); });
     pendingPersist = next;
     queue = next.catch((error) => {
       logger.error?.('[WA-AUTH] Database snapshot save failed; local Baileys auth remains intact:', error?.message || error);
@@ -276,11 +207,10 @@ function createWaAuthPersistence(options = {}) {
     if (lastToken === value) return false;
     await fs.rm(authDir, { recursive: true, force: true });
     await fs.mkdir(authDir, { recursive: true, mode: 0o700 });
-    if (doc && doc.payloadRef !== undefined) await deleteBlobQuietly(doc.payloadRef);
     if (c) {
       await c.updateOne(
         { _id: id },
-        { $set: { revision: 0, resetToken: value, updatedAt: new Date() }, $unset: { payload: '', payloadRef: '' } },
+        { $set: { revision: 0, resetToken: value, updatedAt: new Date() }, $unset: { payload: '' } },
         { upsert: true },
       );
     } else {
@@ -349,10 +279,39 @@ function createWaAuthPersistence(options = {}) {
     } catch (_) { /* best effort */ }
   }
 
+  function runTrailing() {
+    if (!trailing) return Promise.resolve(false);
+    const current = trailing;
+    trailing = null;
+    clearTimeout(current.timer);
+    lastKeySnapshotAt = Date.now();
+    return schedulePersist(current.isCurrent).then(current.resolve, () => current.resolve(false));
+  }
+
+  function scheduleKeyPersist(isCurrent = () => true) {
+    if (!mongoUri) return Promise.resolve(false);
+    const wait = Math.max(0, lastKeySnapshotAt + SNAPSHOT_INTERVAL_MS - Date.now());
+    if (wait === 0) {
+      lastKeySnapshotAt = Date.now();
+      return schedulePersist(isCurrent);
+    }
+    if (!trailing) {
+      let resolveFn;
+      const promise = new Promise((resolve) => { resolveFn = resolve; });
+      const timer = setTimeout(() => { runTrailing(); }, wait);
+      if (timer.unref) timer.unref();
+      trailing = { timer, promise, resolve: resolveFn, isCurrent };
+    }
+    return trailing.promise;
+  }
+
   // Save the newest login right now and wait for it (used when the process is stopping).
   async function flush() {
     if (!mongoUri) return false;
-    try { await schedulePersist(); } catch (_) { /* logged inside */ }
+    try {
+      if (trailing) await runTrailing();
+      else await schedulePersist();
+    } catch (_) { /* logged inside */ }
     await queue;
     return true;
   }
@@ -379,12 +338,10 @@ function createWaAuthPersistence(options = {}) {
         logger.log?.('[WA-AUTH] Existing local Baileys session imported into encrypted database storage.');
         return { mode: 'local-imported', revision };
       }
-      logger.log?.('[WA-AUTH] No stored login and no local session: waiting for a fresh pairing.');
       return { mode: 'empty', revision: 0 };
     }
 
-    const hasStoredPayload = Boolean(doc.payload) || (doc.payloadRef !== undefined && doc.payloadRef !== null);
-    if (!hasStoredPayload) {
+    if (!doc.payload) {
       const hasLocalSession = await fs.access(path.join(authDir, 'creds.json')).then(() => true, () => false);
       if (hasLocalSession && Number(doc.revision || 0) === 0) {
         revision = 0;
@@ -392,10 +349,7 @@ function createWaAuthPersistence(options = {}) {
         logger.log?.('[WA-AUTH] Existing local Baileys session imported into encrypted database storage.');
         return { mode: 'local-imported', revision };
       }
-      if (Number(doc.revision || 0) === 0) {
-        logger.log?.('[WA-AUTH] No stored login and no local session: waiting for a fresh pairing.');
-        return { mode: 'empty', revision: 0 };
-      }
+      if (Number(doc.revision || 0) === 0) return { mode: 'empty', revision: 0 };
       throw new Error('The stored WhatsApp auth record has no encrypted snapshot.');
     }
 
@@ -410,21 +364,17 @@ function createWaAuthPersistence(options = {}) {
       return { mode: 'local-imported', revision };
     }
 
-    logger.log?.(`[WA-AUTH] Database snapshot revision ${doc.revision}, last written ${doc.updatedAt ? new Date(doc.updatedAt).toISOString() : 'unknown'} by ${doc.writerId || 'unknown'}; local revision ${marker === null ? 'none' : marker}.`);
-    const decrypted = JSON.parse(decrypt(await readStoredPayload(doc), key).toString('utf8'));
+    const decrypted = JSON.parse(decrypt(doc.payload, key).toString('utf8'));
     if (decrypted.format !== FORMAT_VERSION || !decrypted.entries || typeof decrypted.entries !== 'object') throw new Error('Invalid encrypted WhatsApp auth snapshot payload.');
     const remoteRevision = Number(doc.revision || 0);
     if (!hasLocalCreds || marker < remoteRevision) {
       await writeSnapshot(authDir, decrypted.entries);
       await saveMarker(remoteRevision);
       revision = remoteRevision;
-      knownPayloadRef = doc.payloadRef;
       logger.log?.(`[WA-AUTH] Restored encrypted Baileys auth snapshot revision ${remoteRevision}.`);
       return { mode: 'database-restored', revision };
     }
     revision = marker;
-    knownPayloadRef = doc.payloadRef;
-    logger.log?.(`[WA-AUTH] Kept local auth files (local revision ${marker}, database revision ${remoteRevision}).`);
     await schedulePersist();
     return { mode: 'local-newer', revision };
   }
@@ -436,13 +386,14 @@ function createWaAuthPersistence(options = {}) {
         await keyStore.set(data);
         // Do not block Baileys' message pipeline on a full-snapshot database write;
         // a slow or unreachable database must never stall incoming messages.
-        schedulePersist(isCurrent).catch(() => {});
+        scheduleKeyPersist(isCurrent).catch(() => {});
       },
     };
   }
 
   async function close() {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
+    if (trailing) await runTrailing();
     await queue;
     if (client) await client.close().catch(() => {});
     client = null;
