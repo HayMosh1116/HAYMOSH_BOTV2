@@ -300,7 +300,7 @@ const PrinceAntiEdit = async (Prince, info) => {
 // by every connection of this process and saved in the bot's settings database
 // ("AUTO_REPLY_STATE"). That database is restored from the online database on every start,
 // so reconnects, redeploys and moving to another host never reset the cooldown.
-const autoReplyState = { loaded: false, replied: {}, owner: {}, timer: null, setSetting: null };
+const autoReplyState = { loaded: false, replied: {}, owner: {}, func: {}, timer: null, setSetting: null };
 
 function loadAutoReplyState(getSetting) {
     if (autoReplyState.loaded) return autoReplyState;
@@ -309,6 +309,7 @@ function loadAutoReplyState(getSetting) {
         const raw = JSON.parse(String(getSetting("AUTO_REPLY_STATE", "{}") || "{}"));
         if (raw && typeof raw.replied === "object" && raw.replied) autoReplyState.replied = raw.replied;
         if (raw && typeof raw.owner === "object" && raw.owner) autoReplyState.owner = raw.owner;
+        if (raw && typeof raw.func === "object" && raw.func) autoReplyState.func = raw.func;
     } catch (_) { /* start empty */ }
     return autoReplyState;
 }
@@ -322,6 +323,11 @@ function pruneAutoReplyState(now = Date.now()) {
     );
     autoReplyState.replied = trim(autoReplyState.replied, 14 * 24 * 3600000, 3000);
     autoReplyState.owner = trim(autoReplyState.owner, 3 * 24 * 3600000, 1000);
+    autoReplyState.func = Object.fromEntries(
+        Object.entries(autoReplyState.func)
+            .filter(([, e]) => e && Number(e.t) > 0 && now - Number(e.t) < 14 * 24 * 3600000)
+            .slice(0, 3000),
+    );
 }
 
 function saveAutoReplyStateNow() {
@@ -330,7 +336,7 @@ function saveAutoReplyStateNow() {
     pruneAutoReplyState();
     return autoReplyState.setSetting(
         "AUTO_REPLY_STATE",
-        JSON.stringify({ replied: autoReplyState.replied, owner: autoReplyState.owner }),
+        JSON.stringify({ replied: autoReplyState.replied, owner: autoReplyState.owner, func: autoReplyState.func }),
     );
 }
 
@@ -345,8 +351,69 @@ function flushAutoReplyState() {
     return saveAutoReplyStateNow();
 }
 
+// ---- auto reply "companion" (.setautoreplyfunc) ----
+// After the auto reply, a person who writes again gets up to 3 short, styled replies:
+// two friendly ones that keep them company, then a goodbye. Nothing more after that.
+const FUNC_MAX_REPLIES = 3;
+const COMPANION_BANNER_TOP = "╭━━━━━━━━━━━ ⋆｡°✩ 💜 ✩°｡⋆ ━━━━━━━━━━━╮";
+const COMPANION_BANNER_BOTTOM = "╰━━━━━━━━━━━ ⋆｡°✩ 💜 ✩°｡⋆ ━━━━━━━━━━━╯";
+
+// Mathematical bold italic letters (𝑨𝒃𝒄...). Anything that is not A-Z or a-z stays as it is.
+function toBoldItalic(text) {
+    return Array.from(String(text)).map((ch) => {
+        const c = ch.codePointAt(0);
+        if (c >= 65 && c <= 90) return String.fromCodePoint(0x1D468 + c - 65);
+        if (c >= 97 && c <= 122) return String.fromCodePoint(0x1D482 + c - 97);
+        return ch;
+    }).join("");
+}
+
+function cleanDisplayName(value, fallback, max = 24) {
+    const cleaned = String(value || "").replace(/[^\p{L}\p{N} _.-]/gu, "").replace(/\s+/g, " ").trim().slice(0, max);
+    return cleaned || fallback;
+}
+
+// stage 1 and 2: keep the person company; stage 3: goodbye. Names are configurable.
+function buildCompanionMessage(stage, { botName, ownerName, personName, variant } = {}) {
+    const f = toBoldItalic;
+    const bot = `『 ${f(cleanDisplayName(botName, "HAYWHY_APEX").toUpperCase())} 』`;
+    const owner = `『 ${f(cleanDisplayName(ownerName, "DEV_HAYWHY").toUpperCase())} 』`;
+    const who = f(cleanDisplayName(personName, "friend", 18));
+    const v = variant === 0 || variant === 1 ? variant : Math.floor(Math.random() * 2);
+    let lines;
+    if (stage <= 1) {
+        lines = v === 0 ? [
+            `${bot} ${f("is here to keep you company")} 👾`,
+            `${f("while")} ${owner} ${f("is busy coding.")} 💻`,
+            `${f("Tell me what's on your mind and I'll pass it along.")} 💜`,
+        ] : [
+            `${f("While waiting for")} ${owner}${f(",")} ${bot} ${f("can keep you company.")} 👾`,
+            `${f("Say hi or ask away, everything you send is saved for him.")} 💜`,
+            `${f("He'll get back to you shortly.")} 💻`,
+        ];
+    } else if (stage === 2) {
+        lines = v === 0 ? [
+            `${f("Got it,")} ${who}${f("!")} ${f("Your message is saved for")} ${owner}${f(".")} 👾`,
+            `${f("He's still deep in the code, so I'm staying right here with you.")} 💻`,
+            `${f("Anything else to add? I'll make sure he sees it.")} 💜`,
+        ] : [
+            `${f("Noted,")} ${who}${f(".")} 💜`,
+            `${bot} ${f("is still on duty while")} ${owner} ${f("is busy coding.")} 💻`,
+            `${f("One more thing to share? I'll tell him.")} 👾`,
+        ];
+    } else {
+        lines = [
+            `${f("Bye boss!")} 👋💜`,
+            `${owner} ${f("wouldn't like many chats here, so he can read your request.")} 💻`,
+            `${f("Please wait for his reply, he'll get back to you shortly.")} 👾`,
+        ];
+    }
+    return [COMPANION_BANNER_TOP, ...lines, COMPANION_BANNER_BOTTOM].join("\n");
+}
+
 function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) {
     if (typeof setSetting === "function") autoReplyState.setSetting = setSetting;
+    global.PRINCE_AUTOREPLY_FUNC = true;
     const state = loadAutoReplyState(getSetting);
     const VISIBLE_TYPES = [
         "conversation", "extendedTextMessage", "imageMessage", "videoMessage", "audioMessage",
@@ -367,6 +434,10 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
     const isPrivateChat = (jid) => /@(s\.whatsapp\.net|lid)$/.test(String(jid || ""));
     const on = (v) => ["true", "on"].includes(String(v).toLowerCase());
     const lastOf = (table, keys) => Math.max(0, ...keys.map((k) => Number(table[k] || 0)));
+    const funcProgress = (keys) => keys
+        .map((k) => state.func[k])
+        .filter(Boolean)
+        .reduce((best, e) => (Number(e.n) > best.n ? { n: Number(e.n), t: Number(e.t) || 0 } : best), { n: 0, t: 0 });
     const cooldownMs = () => Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6) * 3600000;
     const activeMs = () => Math.max(0, Number(getSetting("AUTO_REPLY_ACTIVE_HOURS", "24")) || 0) * 3600000;
 
@@ -417,8 +488,60 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                 if (prefix && body.trim().startsWith(prefix)) continue; // a command, not a chat
 
                 const now = Date.now();
+                const lastRep = lastOf(state.replied, keys);
+                const inCycle = lastRep > 0 && now - lastRep < cooldownMs();
+
+                // Someone who already got the auto reply writes again: the optional companion
+                // replies (.setautoreplyfunc on), at most FUNC_MAX_REPLIES per auto reply.
+                if (inCycle) {
+                    if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) continue;
+                    if (pending.has(jid) || revoked.has(m.key.id)) continue;
+                    if (lastOf(state.owner, keys) >= lastRep) continue; // the owner took over this chat
+                    const progress = funcProgress(keys);
+                    if (progress.n >= FUNC_MAX_REPLIES) continue;
+                    pending.add(jid);
+                    // One reply per burst of messages: wait, then answer once.
+                    const gapMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_GAP_SECONDS", "20"))) * 1000;
+                    const minMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_DELAY_SECONDS", "5"))) * 1000;
+                    const waitMs = Math.min(30000, Math.max(minMs, gapMs - (now - Math.max(lastRep, progress.t))));
+                    const followId = m.key.id;
+                    setTimeout(async () => {
+                        try {
+                            if (revoked.has(followId)) return;
+                            if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
+                            if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) return;
+                            const t = Date.now();
+                            const repNow = lastOf(state.replied, keys);
+                            if (!(repNow > 0 && t - repNow < cooldownMs())) return; // that auto reply cycle ended
+                            if (lastOf(state.owner, keys) >= repNow) return; // the owner took over
+                            const pr = funcProgress(keys);
+                            if (pr.n >= FUNC_MAX_REPLIES) return;
+                            const stage = pr.n + 1;
+                            const text = buildCompanionMessage(stage, {
+                                botName: getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX"),
+                                ownerName: getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY"),
+                                personName: m.pushName,
+                            });
+                            // Count it and save it BEFORE sending, so a restart cannot repeat it.
+                            for (const k of keys) state.func[k] = { n: stage, t };
+                            saveAutoReplyStateNow();
+                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("composing", jid); } catch (_) {}
+                            const id = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
+                            autoSentIds.add(id);
+                            if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
+                            await Prince.sendMessage(jid, { text }, { quoted: m, messageId: id });
+                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("paused", jid); } catch (_) {}
+                            console.log(`[AUTOREPLY] Companion reply ${stage}/${FUNC_MAX_REPLIES} sent to ${jid}`);
+                        } catch (e) {
+                            console.error("Auto-reply companion error:", e.message);
+                        } finally {
+                            pending.delete(jid);
+                        }
+                    }, waitMs);
+                    continue;
+                }
+
                 if (now - lastOf(state.owner, keys) < activeMs()) continue;
-                if (now - lastOf(state.replied, keys) < cooldownMs()) continue;
                 if (pending.has(jid) || revoked.has(m.key.id)) continue;
                 pending.add(jid);
 
@@ -441,6 +564,7 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
 
                         // Record the answer BEFORE sending, and save it right away.
                         for (const k of keys) state.replied[k] = t;
+                        for (const k of keys) state.func[k] = { n: 0, t };
                         saveAutoReplyStateNow();
 
                         const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
@@ -681,6 +805,6 @@ async function handlePlainReveal(Prince, ms) {
 
 module.exports = {
     logger, emojis, PrinceAutoReact, PrinceTechApi, PrinceApiKey, PrinceAntiLink,
-    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
+    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, buildCompanionMessage, toBoldItalic, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
     PrinceAnticall, PrinceViewOnce, getViewOnceContent,
 };
