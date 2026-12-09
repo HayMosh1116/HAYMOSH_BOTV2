@@ -217,6 +217,7 @@ gmd(
         `Message: ${msg || "_default message_"}\n\n` +
         `Use *.setautoreply on* or *.setautoreply off*\n` +
         `Change the message with *.setautoreplymsg your text*\n` +
+        `Companion replies: *${/^(true|on)$/i.test(String(getSetting("AUTO_REPLY_FUNC", "false"))) ? "ON" : "OFF"}* (*.setautoreplyfunc*)\n` +
         `_Only people who message you first in a private chat get the reply, once every 6 hours. Chats you have written in during the last 24 hours are skipped._`
       );
     }
@@ -234,6 +235,85 @@ gmd(
     } catch (error) {
       await reply(`❌ Error: ${error.message}`);
     }
+  },
+);
+
+gmd(
+  {
+    pattern: "setautoreplyfunc",
+    aliases: ["autoreplyfunc", "setautoreplycompanion"],
+    react: "💜",
+    category: "owner",
+    description: "Turn the auto reply companion (3 friendly replies) on or off",
+  },
+  async (from, Prince, conText) => {
+    const { q, reply, react, isSuperUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    const value = parseBooleanInput(q);
+    const current = String(getSetting("AUTO_REPLY_FUNC", "false")).toLowerCase();
+    const currentOn = current === "true" || current === "on";
+    if (!value || !["true", "false"].includes(value)) {
+      let preview = "";
+      try {
+        preview = require("../mayel/gmdFunctions2").buildCompanionMessage(1, {
+          botName: getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX"),
+          ownerName: getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY"),
+          personName: "Friend",
+          variant: 0,
+        });
+      } catch (_) {}
+      return reply(
+        `*AUTO REPLY COMPANION*\n\nStatus: *${currentOn ? "ON" : "OFF"}*\n` +
+        `Names: *${getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX")}* and *${getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY")}*\n\n` +
+        `After the auto reply, a person who writes again gets up to 3 replies: two friendly ones, then a goodbye. Nothing more after that.\n\n` +
+        `Use *.setautoreplyfunc on* or *.setautoreplyfunc off*\n` +
+        `Change the names with *.setautoreplynames BOT_NAME | OWNER_NAME*\n` +
+        `_It only works while *.setautoreply* is ON._` +
+        (preview ? `\n\n*Example of the first reply:*\n${preview}` : "")
+      );
+    }
+    if ((value === "true") === currentOn) {
+      return reply(`⚠️ Auto reply companion is already: *${currentOn ? "ON" : "OFF"}*`);
+    }
+    setSetting("AUTO_REPLY_FUNC", value);
+    await react("✅");
+    await reply(`✅ Auto reply companion set to: *${value === "true" ? "ON" : "OFF"}*`);
+    if (value === "true") {
+      if (!global.PRINCE_AUTOREPLY_FUNC) {
+        await reply("⚠️ The companion is not installed on this bot: update index.js, mayel/gmdFunctions2.js and prince/settings.js, then redeploy.");
+      }
+      const base = String(getSetting("AUTO_REPLY", "false")).toLowerCase();
+      if (base !== "true" && base !== "on") {
+        await reply("ℹ️ Turn on the auto reply too with *.setautoreply on*, because the companion starts after it.");
+      }
+    }
+  },
+);
+
+gmd(
+  {
+    pattern: "setautoreplynames",
+    aliases: ["autoreplynames"],
+    react: "💜",
+    category: "owner",
+    description: "Set the two names used by the auto reply companion",
+  },
+  async (from, Prince, conText) => {
+    const { q, reply, react, isSuperUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    const parts = String(q || "").split("|").map((x) => x.trim());
+    const clean = (x) => x.replace(/[^\p{L}\p{N} _.-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 24);
+    const [botName, ownerName] = [clean(parts[0] || ""), clean(parts[1] || "")];
+    if (!botName || !ownerName) {
+      return reply(
+        `*Auto reply names*\n\nBot: *${getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX")}*\nOwner: *${getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY")}*\n\n` +
+        `Use: *.setautoreplynames HAYWHY_APEX | DEV_HAYWHY*`
+      );
+    }
+    setSetting("AUTO_REPLY_BOT_NAME", botName);
+    setSetting("AUTO_REPLY_OWNER_NAME", ownerName);
+    await react("✅");
+    await reply(`✅ Names saved: *${botName}* and *${ownerName}*`);
   },
 );
 
