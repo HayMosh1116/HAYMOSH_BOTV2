@@ -349,8 +349,13 @@ function createWaAuthPersistence(options = {}) {
         logger.log?.('[WA-AUTH] Existing local Baileys session imported into encrypted database storage.');
         return { mode: 'local-imported', revision };
       }
-      if (Number(doc.revision || 0) === 0) return { mode: 'empty', revision: 0 };
-      throw new Error('The stored WhatsApp auth record has no encrypted snapshot.');
+      // A reset or an interrupted cleanup can leave revision metadata behind
+      // after the encrypted payload has been removed. With no local creds there
+      // is no login to restore, so this is a clean first-pairing state rather
+      // than a fatal database error. The next key/credential save will create a
+      // fresh encrypted snapshot.
+      logger.log?.('[WA-AUTH] No stored login and no local session: waiting for a fresh pairing.');
+      return { mode: 'empty', revision: Number(doc.revision || 0) };
     }
 
     const marker = await localRevision();

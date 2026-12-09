@@ -95,6 +95,17 @@ test('an empty database record permits first-time pairing and later accepts the 
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('treats a payload-less nonzero auth record as fresh pairing when no local creds exist', async () => {
+  const directory = tempDir();
+  const collection = fakeCollection({ _id: id, revision: 4, updatedAt: new Date() });
+  try {
+    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+    const result = await persistence.initialize();
+    assert.equal(result.mode, 'empty');
+    assert.equal(result.revision, 4);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('restores the newest encrypted database snapshot before socket creation', async () => {
   const directory = tempDir();
   const payload = encrypt(Buffer.from(JSON.stringify({ format: 1, entries: {
