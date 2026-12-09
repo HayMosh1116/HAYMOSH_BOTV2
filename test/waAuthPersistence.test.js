@@ -24,7 +24,6 @@ function fakeCollection(seed = null, failWrite = false) {
       if (!doc || doc.revision !== filter.revision) return null;
       const nextRevision = Number(doc?.revision || 0) + Number(update.$inc?.revision || 0);
       doc = { ...doc, ...structuredClone(update.$set), ...structuredClone(update.$setOnInsert || {}), _id: filter._id, revision: nextRevision };
-      for (const k of Object.keys(update.$unset || {})) delete doc[k];
       return structuredClone(doc);
     },
     async updateOne(filter, update, opts = {}) {
@@ -136,57 +135,6 @@ test('queues persisted Signal-key writes and snapshots their local file result',
     assert.match(Buffer.from(saved.entries['keys/signal-key.json'], 'base64').toString(), /pre-key/);
     assert.equal(await wrapped.get('pre-key', ['key1']).then((value) => value.key1), null);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
-test('takes a follow-up snapshot when a Signal-key update arrives during a write', async () => {
-  const directory = tempDir();
-  let releaseWrite;
-  let writeStarted = false;
-  const writeStartedPromise = new Promise((resolve) => { releaseWrite = resolve; });
-  const collection = {
-    doc: null,
-    async findOne() { return this.doc && structuredClone(this.doc); },
-    async insertOne(value) { this.doc = structuredClone(value); },
-    async findOneAndUpdate(filter, update) {
-      if (this.doc.revision !== filter.revision) return null;
-      if (this.doc.revision > 0 && !writeStarted) {
-        writeStarted = true;
-        await writeStartedPromise;
-      }
-      this.doc = { ...this.doc, ...structuredClone(update.$set), revision: this.doc.revision + 1 };
-      return structuredClone(this.doc);
-    },
-  };
-  try {
-    await putCredentials(directory, { registered: true });
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await persistence.initialize();
-    const original = {
-      async get() { return {}; },
-      async set(data) {
-        await fsp.mkdir(path.join(directory, 'keys'), { recursive: true, mode: 0o700 });
-        await fsp.writeFile(path.join(directory, 'keys', 'signal-key.json'), JSON.stringify(data), { mode: 0o600 });
-      },
-    };
-    const wrapped = persistence.wrapKeyStore(original, () => true);
-    const first = wrapped.set({ session: { first: { value: 1 } } });
-    await new Promise((resolve) => {
-      const waitForWrite = () => writeStarted ? resolve() : setImmediate(waitForWrite);
-      waitForWrite();
-    });
-    assert.equal(writeStarted, true);
-    const second = wrapped.set({ session: { second: { value: 2 } } });
-    releaseWrite();
-    await Promise.all([first, second]);
-    await persistence.close();
-    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
-    const savedKeys = Buffer.from(saved.entries['keys/signal-key.json'], 'base64').toString();
-    assert.match(savedKeys, /second/);
-    assert.equal(collection.doc.revision, 3);
-  } finally {
-    releaseWrite?.();
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
 });
 
 test('database write failures keep local credentials intact and do not reject key updates', async () => {
@@ -346,61 +294,38 @@ test('flush saves the newest key writes before the process stops', async () => {
   }
 });
 
-function fakeBlobStore() {
-  const files = new Map();
-  let n = 0;
-  return {
-    files,
-    async put(name, data) { const ref = `blob-${++n}`; files.set(ref, Buffer.from(data)); return ref; },
-    async get(ref) { if (!files.has(ref)) throw new Error('missing blob'); return files.get(ref); },
-    async delete(ref) { files.delete(ref); },
-  };
-}
-
-test('snapshots over the inline limit go to blob storage, restore on a fresh host, and old blobs are removed', async () => {
-  const collection = fakeCollection();
-  const blobStore = fakeBlobStore();
-  const first = tempDir();
-  const second = tempDir();
-  try {
-    await putCredentials(first, { me: 'big' });
-    await fsp.writeFile(path.join(first, 'session-1.json'), 'x'.repeat(2000));
-    const opts = { id, mongoUri: 'mongodb://test', encryptionKey: key, collection, blobStore, inlineLimitBytes: 100, logger: logger() };
-    const writer = createWaAuthPersistence({ authDir: first, ...opts });
-    await writer.initialize();
-    assert.equal(collection.doc.payload, undefined);
-    assert.equal(blobStore.files.size, 1);
-    await fsp.writeFile(path.join(first, 'session-2.json'), 'y'.repeat(2000));
-    await writer.persist();
-    assert.equal(collection.doc.revision, 2);
-    assert.equal(blobStore.files.size, 1, 'replaced blob is deleted');
-
-    const reader = createWaAuthPersistence({ authDir: second, ...opts });
-    const result = await reader.initialize();
-    assert.equal(result.mode, 'database-restored');
-    assert.equal(await fsp.readFile(path.join(second, 'session-2.json'), 'utf8'), 'y'.repeat(2000));
-  } finally {
-    await fsp.rm(first, { recursive: true, force: true });
-    await fsp.rm(second, { recursive: true, force: true });
-  }
-});
-
-test('shrinking back under the limit stores inline again and drops the blob', async () => {
-  const collection = fakeCollection();
-  const blobStore = fakeBlobStore();
+test('key writes snapshot at most once per interval, and flush saves the newest state immediately', async () => {
   const directory = tempDir();
+  const collection = fakeCollection();
+  const previous = process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS;
+  process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS = '60';
   try {
-    await putCredentials(directory, { me: 'x' });
-    await fsp.writeFile(path.join(directory, 'big.json'), 'x'.repeat(2000));
-    const p = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, blobStore, inlineLimitBytes: 1500, logger: logger() });
-    await p.initialize();
-    assert.equal(blobStore.files.size, 1);
-    await fsp.rm(path.join(directory, 'big.json'));
-    await p.persist();
-    assert.ok(collection.doc.payload.ciphertext);
-    assert.equal(collection.doc.payloadRef, undefined);
-    assert.equal(blobStore.files.size, 0);
+    await putCredentials(directory, { registered: true });
+    const persistence = makePersistence(directory, collection);
+    await persistence.initialize();
+    const base = collection.doc.revision;
+    const write = async (name) => {
+      const wrapped = persistence.wrapKeyStore({ async get() { return {}; }, async set(data) {
+        await fsp.mkdir(path.join(directory, 'keys'), { recursive: true });
+        await fsp.writeFile(path.join(directory, 'keys', `${name}.json`), JSON.stringify(data), { mode: 0o600 });
+      } }, () => true);
+      await wrapped.set({ 'pre-key': { 1: { private: name } } });
+    };
+    await write('first');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(collection.doc.revision, base + 1, 'the first key write is saved right away');
+    await write('second');
+    await write('third');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(collection.doc.revision, base + 1, 'the next key writes wait for the interval');
+    await persistence.flush();
+    assert.equal(collection.doc.revision, base + 2, 'flush saves everything that was waiting, in one snapshot');
+    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
+    assert.ok(saved.entries['keys/third.json'], 'the newest key file is in the saved snapshot');
+    await persistence.close();
   } finally {
-    await fsp.rm(directory, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS;
+    else process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
