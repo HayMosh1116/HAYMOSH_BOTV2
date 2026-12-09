@@ -138,6 +138,57 @@ test('queues persisted Signal-key writes and snapshots their local file result',
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('takes a follow-up snapshot when a Signal-key update arrives during a write', async () => {
+  const directory = tempDir();
+  let releaseWrite;
+  let writeStarted = false;
+  const writeStartedPromise = new Promise((resolve) => { releaseWrite = resolve; });
+  const collection = {
+    doc: null,
+    async findOne() { return this.doc && structuredClone(this.doc); },
+    async insertOne(value) { this.doc = structuredClone(value); },
+    async findOneAndUpdate(filter, update) {
+      if (this.doc.revision !== filter.revision) return null;
+      if (this.doc.revision > 0 && !writeStarted) {
+        writeStarted = true;
+        await writeStartedPromise;
+      }
+      this.doc = { ...this.doc, ...structuredClone(update.$set), revision: this.doc.revision + 1 };
+      return structuredClone(this.doc);
+    },
+  };
+  try {
+    await putCredentials(directory, { registered: true });
+    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
+    await persistence.initialize();
+    const original = {
+      async get() { return {}; },
+      async set(data) {
+        await fsp.mkdir(path.join(directory, 'keys'), { recursive: true, mode: 0o700 });
+        await fsp.writeFile(path.join(directory, 'keys', 'signal-key.json'), JSON.stringify(data), { mode: 0o600 });
+      },
+    };
+    const wrapped = persistence.wrapKeyStore(original, () => true);
+    const first = wrapped.set({ session: { first: { value: 1 } } });
+    await new Promise((resolve) => {
+      const waitForWrite = () => writeStarted ? resolve() : setImmediate(waitForWrite);
+      waitForWrite();
+    });
+    assert.equal(writeStarted, true);
+    const second = wrapped.set({ session: { second: { value: 2 } } });
+    releaseWrite();
+    await Promise.all([first, second]);
+    await persistence.close();
+    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
+    const savedKeys = Buffer.from(saved.entries['keys/signal-key.json'], 'base64').toString();
+    assert.match(savedKeys, /second/);
+    assert.equal(collection.doc.revision, 3);
+  } finally {
+    releaseWrite?.();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('database write failures keep local credentials intact and do not reject key updates', async () => {
   const directory = tempDir();
   const collection = fakeCollection(null, true);

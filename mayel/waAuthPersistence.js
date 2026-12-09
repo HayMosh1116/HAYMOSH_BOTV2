@@ -114,6 +114,7 @@ function createWaAuthPersistence(options = {}) {
   const instanceId = crypto.randomUUID();
   const hostLabel = String(process.env.RAILWAY_SERVICE_NAME || process.env.DYNO || process.env.HOSTNAME || require('os').hostname() || 'unknown').slice(0, 60);
   let leaseTimer = null;
+  let persistRequested = false;
 
   async function getCollection() {
     if (!mongoUri) return null;
@@ -232,9 +233,25 @@ function createWaAuthPersistence(options = {}) {
   let pendingPersist = null;
   function schedulePersist(isCurrent = () => true) {
     if (!mongoUri) return Promise.resolve(false);
-    // Coalesce bursts: a run that has not started yet will snapshot the newest files anyway.
+    // Coalesce bursts, but never lose an update that arrives while a snapshot is
+    // already running. Signal key files change frequently during message decrypts;
+    // without this dirty flag, a key update could be written locally after the
+    // snapshot read and remain absent from Mongo until the next unrelated update.
+    persistRequested = true;
     if (pendingPersist) return pendingPersist;
-    const next = queue.then(() => { pendingPersist = null; return persistNow(isCurrent); });
+    const next = queue.then(async () => {
+      let result = false;
+      try {
+        do {
+          persistRequested = false;
+          result = await persistNow(isCurrent);
+        } while (persistRequested && !writerFenced);
+        return result;
+      } finally {
+        // Allow a later key update to retry after a transient database failure.
+        pendingPersist = null;
+      }
+    });
     pendingPersist = next;
     queue = next.catch((error) => {
       logger.error?.('[WA-AUTH] Database snapshot save failed; local Baileys auth remains intact:', error?.message || error);
