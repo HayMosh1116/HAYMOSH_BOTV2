@@ -1,13 +1,16 @@
 const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
-const { MongoClient } = require('mongodb');
+const { MongoClient, GridFSBucket, ObjectId } = require('mongodb');
 
 const FORMAT_VERSION = 1;
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const MARKER = '.wa-auth-db-revision';
 const FENCE_QUIET_MS = 45 * 1000; // another writer silent this long is treated as gone
 const LEASE_TTL_MS = 90 * 1000;
+// MongoDB documents are capped at 16 MB. Snapshots bigger than this are stored in GridFS
+// and the document only keeps a reference to them.
+const INLINE_LIMIT_BYTES = 8 * 1024 * 1024;
 
 function encryptionKey(value = process.env.WA_AUTH_ENCRYPTION_KEY) {
   const input = String(value || '').trim();
@@ -101,11 +104,13 @@ function createWaAuthPersistence(options = {}) {
   const dbName = String(options.dbName || process.env.MONGODB_DB || 'haymosh_bot');
   const id = String(options.id || 'bot_default');
   const logger = options.logger || console;
+  const inlineLimit = Number.isFinite(options.inlineLimitBytes) ? options.inlineLimitBytes : INLINE_LIMIT_BYTES;
   let client;
   let collection;
   let queue = Promise.resolve();
   let revision = 0;
   let writerFenced = false;
+  let knownPayloadRef; // GridFS file holding the snapshot this process last saw or wrote
   const instanceId = crypto.randomUUID();
   const hostLabel = String(process.env.RAILWAY_SERVICE_NAME || process.env.DYNO || process.env.HOSTNAME || require('os').hostname() || 'unknown').slice(0, 60);
   let leaseTimer = null;
@@ -119,6 +124,39 @@ function createWaAuthPersistence(options = {}) {
       collection = client.db(dbName).collection('whatsapp_auth_sessions');
     }
     return collection;
+  }
+
+  function getBlobStore() {
+    if (options.blobStore) return options.blobStore;
+    if (!client) throw new Error('Database client is not connected; cannot use large snapshot storage.');
+    const bucket = new GridFSBucket(client.db(dbName), { bucketName: 'whatsapp_auth_snapshots' });
+    return {
+      put: (name, data) => new Promise((resolve, reject) => {
+        const upload = bucket.openUploadStream(name);
+        upload.once('error', reject);
+        upload.once('finish', () => resolve(upload.id));
+        upload.end(data);
+      }),
+      get: async (ref) => {
+        const chunks = [];
+        for await (const chunk of bucket.openDownloadStream(new ObjectId(String(ref)))) chunks.push(chunk);
+        return Buffer.concat(chunks);
+      },
+      delete: (ref) => bucket.delete(new ObjectId(String(ref))).catch(() => {}),
+    };
+  }
+
+  async function deleteBlobQuietly(ref) {
+    if (ref === undefined || ref === null) return;
+    try { await getBlobStore().delete(ref); } catch (_) { /* best effort */ }
+  }
+
+  async function readStoredPayload(doc) {
+    if (doc.payloadRef !== undefined && doc.payloadRef !== null) {
+      const data = await getBlobStore().get(doc.payloadRef);
+      return JSON.parse(data.toString('utf8'));
+    }
+    return doc.payload;
   }
 
   async function localRevision() {
@@ -142,12 +180,27 @@ function createWaAuthPersistence(options = {}) {
     if (!Object.hasOwn(entries, 'creds.json')) return false;
     const payload = encrypt(Buffer.from(JSON.stringify({ format: FORMAT_VERSION, entries })), encryptionKey(options.encryptionKey));
     if (!isCurrent()) return false;
+    const serialized = JSON.stringify(payload);
+    const large = Buffer.byteLength(serialized) > inlineLimit;
+    let payloadRef;
+    if (large) {
+      payloadRef = await getBlobStore().put(`${id}-${Date.now()}-${instanceId}`, Buffer.from(serialized));
+    }
     const write = () => c.findOneAndUpdate(
       { _id: id, revision },
-      { $set: { payload, updatedAt: new Date(), writerId: instanceId }, $inc: { revision: 1 } },
+      large
+        ? { $set: { payloadRef, updatedAt: new Date(), writerId: instanceId }, $unset: { payload: '' }, $inc: { revision: 1 } }
+        : { $set: { payload, updatedAt: new Date(), writerId: instanceId }, $unset: { payloadRef: '' }, $inc: { revision: 1 } },
       { returnDocument: 'after', includeResultMetadata: false },
     );
-    let result = await write();
+    const previousRef = knownPayloadRef;
+    let result;
+    try {
+      result = await write();
+    } catch (error) {
+      if (large) await deleteBlobQuietly(payloadRef);
+      throw error;
+    }
     if (!result) {
       // Someone else saved a newer revision. If they saved a moment ago they are still alive,
       // so skip this attempt (never overwrite a live writer). If they have been silent for a
@@ -161,10 +214,15 @@ function createWaAuthPersistence(options = {}) {
         result = await write();
       }
       if (!result) {
+        if (large) await deleteBlobQuietly(payloadRef);
         logger.error?.('[WA-AUTH] Skipped saving the login: another copy of the bot saved it a moment ago. Make sure only one copy runs.');
         return false;
       }
     }
+    knownPayloadRef = large ? payloadRef : undefined;
+    // The new snapshot is committed; the one it replaced in large-snapshot storage is garbage.
+    if (previousRef !== undefined && previousRef !== null && String(previousRef) !== String(payloadRef)) await deleteBlobQuietly(previousRef);
+    if (large && revision % 200 === 0) logger.log?.('[WA-AUTH] Snapshot is stored in large-snapshot storage.');
     revision = Number(result.revision || revision + 1);
     await saveMarker(revision);
     if (revision % 200 === 0) logger.log?.(`[WA-AUTH] Snapshot saved to the database (revision ${revision}, ${Object.keys(entries).length} files).`);
@@ -201,10 +259,11 @@ function createWaAuthPersistence(options = {}) {
     if (lastToken === value) return false;
     await fs.rm(authDir, { recursive: true, force: true });
     await fs.mkdir(authDir, { recursive: true, mode: 0o700 });
+    if (doc && doc.payloadRef !== undefined) await deleteBlobQuietly(doc.payloadRef);
     if (c) {
       await c.updateOne(
         { _id: id },
-        { $set: { revision: 0, resetToken: value, updatedAt: new Date() }, $unset: { payload: '' } },
+        { $set: { revision: 0, resetToken: value, updatedAt: new Date() }, $unset: { payload: '', payloadRef: '' } },
         { upsert: true },
       );
     } else {
@@ -307,7 +366,8 @@ function createWaAuthPersistence(options = {}) {
       return { mode: 'empty', revision: 0 };
     }
 
-    if (!doc.payload) {
+    const hasStoredPayload = Boolean(doc.payload) || (doc.payloadRef !== undefined && doc.payloadRef !== null);
+    if (!hasStoredPayload) {
       const hasLocalSession = await fs.access(path.join(authDir, 'creds.json')).then(() => true, () => false);
       if (hasLocalSession && Number(doc.revision || 0) === 0) {
         revision = 0;
@@ -334,17 +394,19 @@ function createWaAuthPersistence(options = {}) {
     }
 
     logger.log?.(`[WA-AUTH] Database snapshot revision ${doc.revision}, last written ${doc.updatedAt ? new Date(doc.updatedAt).toISOString() : 'unknown'} by ${doc.writerId || 'unknown'}; local revision ${marker === null ? 'none' : marker}.`);
-    const decrypted = JSON.parse(decrypt(doc.payload, key).toString('utf8'));
+    const decrypted = JSON.parse(decrypt(await readStoredPayload(doc), key).toString('utf8'));
     if (decrypted.format !== FORMAT_VERSION || !decrypted.entries || typeof decrypted.entries !== 'object') throw new Error('Invalid encrypted WhatsApp auth snapshot payload.');
     const remoteRevision = Number(doc.revision || 0);
     if (!hasLocalCreds || marker < remoteRevision) {
       await writeSnapshot(authDir, decrypted.entries);
       await saveMarker(remoteRevision);
       revision = remoteRevision;
+      knownPayloadRef = doc.payloadRef;
       logger.log?.(`[WA-AUTH] Restored encrypted Baileys auth snapshot revision ${remoteRevision}.`);
       return { mode: 'database-restored', revision };
     }
     revision = marker;
+    knownPayloadRef = doc.payloadRef;
     logger.log?.(`[WA-AUTH] Kept local auth files (local revision ${marker}, database revision ${remoteRevision}).`);
     await schedulePersist();
     return { mode: 'local-newer', revision };

@@ -24,6 +24,7 @@ function fakeCollection(seed = null, failWrite = false) {
       if (!doc || doc.revision !== filter.revision) return null;
       const nextRevision = Number(doc?.revision || 0) + Number(update.$inc?.revision || 0);
       doc = { ...doc, ...structuredClone(update.$set), ...structuredClone(update.$setOnInsert || {}), _id: filter._id, revision: nextRevision };
+      for (const k of Object.keys(update.$unset || {})) delete doc[k];
       return structuredClone(doc);
     },
     async updateOne(filter, update, opts = {}) {
@@ -291,5 +292,64 @@ test('flush saves the newest key writes before the process stops', async () => {
     assert.ok(collection.doc.revision > before);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function fakeBlobStore() {
+  const files = new Map();
+  let n = 0;
+  return {
+    files,
+    async put(name, data) { const ref = `blob-${++n}`; files.set(ref, Buffer.from(data)); return ref; },
+    async get(ref) { if (!files.has(ref)) throw new Error('missing blob'); return files.get(ref); },
+    async delete(ref) { files.delete(ref); },
+  };
+}
+
+test('snapshots over the inline limit go to blob storage, restore on a fresh host, and old blobs are removed', async () => {
+  const collection = fakeCollection();
+  const blobStore = fakeBlobStore();
+  const first = tempDir();
+  const second = tempDir();
+  try {
+    await putCredentials(first, { me: 'big' });
+    await fsp.writeFile(path.join(first, 'session-1.json'), 'x'.repeat(2000));
+    const opts = { id, mongoUri: 'mongodb://test', encryptionKey: key, collection, blobStore, inlineLimitBytes: 100, logger: logger() };
+    const writer = createWaAuthPersistence({ authDir: first, ...opts });
+    await writer.initialize();
+    assert.equal(collection.doc.payload, undefined);
+    assert.equal(blobStore.files.size, 1);
+    await fsp.writeFile(path.join(first, 'session-2.json'), 'y'.repeat(2000));
+    await writer.persist();
+    assert.equal(collection.doc.revision, 2);
+    assert.equal(blobStore.files.size, 1, 'replaced blob is deleted');
+
+    const reader = createWaAuthPersistence({ authDir: second, ...opts });
+    const result = await reader.initialize();
+    assert.equal(result.mode, 'database-restored');
+    assert.equal(await fsp.readFile(path.join(second, 'session-2.json'), 'utf8'), 'y'.repeat(2000));
+  } finally {
+    await fsp.rm(first, { recursive: true, force: true });
+    await fsp.rm(second, { recursive: true, force: true });
+  }
+});
+
+test('shrinking back under the limit stores inline again and drops the blob', async () => {
+  const collection = fakeCollection();
+  const blobStore = fakeBlobStore();
+  const directory = tempDir();
+  try {
+    await putCredentials(directory, { me: 'x' });
+    await fsp.writeFile(path.join(directory, 'big.json'), 'x'.repeat(2000));
+    const p = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, blobStore, inlineLimitBytes: 1500, logger: logger() });
+    await p.initialize();
+    assert.equal(blobStore.files.size, 1);
+    await fsp.rm(path.join(directory, 'big.json'));
+    await p.persist();
+    assert.ok(collection.doc.payload.ciphertext);
+    assert.equal(collection.doc.payloadRef, undefined);
+    assert.equal(blobStore.files.size, 0);
+  } finally {
+    await fsp.rm(directory, { recursive: true, force: true });
   }
 });
