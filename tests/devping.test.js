@@ -77,8 +77,12 @@ const { respondToPing } = require('../mayel/ping');
 function wire(reconnectAppendWindow = null, processMessage = null) {
   const start = source.indexOf('        Prince.ev.on("messages.upsert", async ({ messages = [], type })');
   const end = source.indexOf('\n\n        Prince.ev.on("connection.update",', start);
+  const selectStart = source.indexOf('function selectIncomingMessages(');
+  const selectEnd = source.indexOf('\n}\n', selectStart) + 3;
+  const selectIncomingMessages = vm.runInNewContext(`${source.slice(selectStart, selectEnd)}\nselectIncomingMessages;`, { Date, Set, Number, ownSentIds: new Map() });
   let listener; const dispatched = [];
   vm.runInNewContext(source.slice(start, end), {
+    selectIncomingMessages,
     Prince: { ev: { on: (_, handler) => { listener = handler; } } }, performance,
     incomingMessageDeduplicator: createMessageDeduplicator(),
     reconnectAppendWindow,
