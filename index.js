@@ -182,14 +182,33 @@ function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = 
 }
 
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
-function getEditInfo(message) {
-    const direct = message?.protocolMessage;
+// `fallbackKey` is the message key to use when the edit arrives merged into an upsert
+// (the event buffer drops the protocol message and keeps only `editedMessage`).
+function getEditInfo(message, fallbackKey) {
+    const direct = message?.protocolMessage || message?.message?.protocolMessage;
     const wrapped = message?.editedMessage?.message?.protocolMessage;
-    const isEdit = (pm) => pm && (pm.type === 14 || pm.type === "MESSAGE_EDIT");
-    const pm = isEdit(direct) ? direct : isEdit(wrapped) ? wrapped : null;
-    if (!pm?.key?.id || !pm.editedMessage) return null;
-    return { originalId: pm.key.id, newMessage: pm.editedMessage };
+    const pm = isEditProtocol(direct) ? direct : isEditProtocol(wrapped) ? wrapped : null;
+    if (pm?.key?.id && pm.editedMessage) {
+        return { originalId: pm.key.id, newMessage: unwrapEdited(pm.editedMessage) };
+    }
+    const merged = message?.editedMessage?.message || message?.update?.message?.editedMessage?.message;
+    if (merged && fallbackKey?.id) return { originalId: fallbackKey.id, newMessage: merged };
+    return null;
 }
+
+// Same for a messages.update entry. Returns { originalId, chatJid, newMessage } or null.
+function getEditUpdateInfo(update) {
+    const message = update?.update?.message;
+    const pm = isEditProtocol(message?.protocolMessage) ? message.protocolMessage : null;
+    const newMessage = unwrapEdited(pm?.editedMessage) || message?.editedMessage?.message;
+    if (!newMessage) return null;
+    const key = pm?.key?.id ? pm.key : update?.key;
+    if (!key?.id) return null;
+    return { originalId: key.id, chatJid: key.remoteJid, newMessage };
+}
+
+function isEditProtocol(pm) { return Boolean(pm) && (pm.type === 14 || pm.type === "MESSAGE_EDIT"); }
+function unwrapEdited(edited) { return edited && edited.message ? edited.message : edited; }
 
 const {
     Sticker,

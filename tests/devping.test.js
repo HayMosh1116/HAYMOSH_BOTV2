@@ -78,7 +78,10 @@ function wire(reconnectAppendWindow = null, processMessage = null) {
   const start = source.indexOf('        Prince.ev.on("messages.upsert", async ({ messages = [], type })');
   const end = source.indexOf('\n\n        Prince.ev.on("connection.update",', start);
   let listener; const dispatched = [];
-  vm.runInNewContext(source.slice(start, end), {
+  const selStart = source.indexOf('function selectIncomingMessages(');
+  const selEnd = source.indexOf('\n}\n', selStart) + 3;
+  vm.runInNewContext(`${source.slice(selStart, selEnd)}\n${source.slice(start, end)}`, {
+    ownSentIds: new Map(),
     Prince: { ev: { on: (_, handler) => { listener = handler; } } }, performance,
     incomingMessageDeduplicator: createMessageDeduplicator(),
     reconnectAppendWindow,
