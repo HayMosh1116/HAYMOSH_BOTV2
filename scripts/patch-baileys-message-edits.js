@@ -29,6 +29,22 @@ function patch() {
     if (!fs.existsSync(file)) throw new Error("Unsupported prince-baileys layout: " + file);
   }
 
+  // The offline-node queue sets isProcessing=true and only clears it after the loop finishes.
+  // One node that throws (for example "No sessions") leaves it true forever, so every later
+  // offline node is queued but never processed and WhatsApp events stay held back.
+  const recvPath = path.join(socketDir, "messages-recv.js");
+  if (!fs.existsSync(recvPath)) throw new Error("Unsupported prince-baileys layout: " + recvPath);
+  let recvSource = fs.readFileSync(recvPath, "utf8");
+  if (!recvSource.includes("HAYWHY_OFFLINE_QUEUE_RESILIENT")) {
+    recvSource = replaceExactlyOnce(
+      recvSource,
+      "                    await nodeProcessor(node);\n                }\n                isProcessing = false;\n            };\n            promise().catch(error => onUnexpectedError(error, 'processing offline nodes'));",
+      "                    try {\n                        await nodeProcessor(node);\n                    }\n                    catch (error) {\n                        onUnexpectedError(error, 'processing offline nodes');\n                    }\n                }\n                isProcessing = false;\n            }; // HAYWHY_OFFLINE_QUEUE_RESILIENT\n            promise().catch(error => { isProcessing = false; onUnexpectedError(error, 'processing offline nodes'); });",
+      "offline queue"
+    );
+    fs.writeFileSync(recvPath, recvSource);
+  }
+
   let processSource = fs.readFileSync(processPath, "utf8");
   if (!processSource.includes("HAYWHY_ENCRYPTED_EDIT_COMPAT")) {
     processSource = replaceExactlyOnce(
