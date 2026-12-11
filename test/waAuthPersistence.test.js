@@ -1,342 +1,323 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { createWaAuthPersistence, encrypt, decrypt, encryptionKey } = require('../mayel/waAuthPersistence');
+const { createWaAuthPersistence, encrypt, decrypt, encryptionKey, keyFileName } = require('../mayel/waAuthPersistence');
 
-const key = crypto.randomBytes(32).toString('base64');
-const id = 'test-bot';
-function tempDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'wa-auth-persist-')); }
-function logger() { return { log() {}, warn() {}, error() {} }; }
-function fakeCollection(seed = null, failWrite = false) {
-  let doc = seed;
-  return {
-    async findOne() { return doc && structuredClone(doc); },
-    async insertOne(value) {
-      if (doc) { const error = new Error('duplicate key'); error.code = 11000; throw error; }
-      doc = structuredClone(value);
-    },
-    async findOneAndUpdate(filter, update) {
-      if (failWrite) throw new Error('simulated database outage');
-      if (!doc || doc.revision !== filter.revision) return null;
-      const nextRevision = Number(doc?.revision || 0) + Number(update.$inc?.revision || 0);
-      doc = { ...doc, ...structuredClone(update.$set), ...structuredClone(update.$setOnInsert || {}), _id: filter._id, revision: nextRevision };
-      return structuredClone(doc);
-    },
-    async updateOne(filter, update, opts = {}) {
-      const matches = (d) => Object.entries(filter).every(([k, v]) => {
-        if (k === '_id') return d._id === v;
-        if (v && typeof v === 'object' && '$exists' in v) return (d[k] !== undefined) === v.$exists;
-        return d[k] === v;
-      });
+const key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const id = 'bot_test';
+const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wa-auth-'));
+const logger = () => ({ lines: [], errors: [], log(m) { this.lines.push(m); }, warn(m) { this.lines.push(m); }, error(...a) { this.errors.push(a.join(' ')); } });
+
+function fakeCollection() {
+  const store = new Map();
+  const matches = (d, f) => Object.entries(f).every(([k, v]) => {
+    if (v && typeof v === 'object' && '$in' in v) return v.$in.includes(d[k]);
+    if (v && typeof v === 'object' && '$exists' in v) return (d[k] !== undefined) === v.$exists;
+    return d[k] === v;
+  });
+  const apply = (doc, update) => {
+    Object.assign(doc, structuredClone(update.$set || {}));
+    for (const [k, n] of Object.entries(update.$inc || {})) doc[k] = Number(doc[k] || 0) + n;
+    for (const k of Object.keys(update.$unset || {})) delete doc[k];
+  };
+  const c = {
+    failWrites: false,
+    async findOne(f) { for (const d of store.values()) if (matches(d, f)) return structuredClone(d); return null; },
+    find(f) { return { toArray: async () => [...store.values()].filter((d) => matches(d, f)).map((d) => structuredClone(d)) }; },
+    async insertOne(d) { if (store.has(d._id)) { const e = new Error('duplicate'); e.code = 11000; throw e; } store.set(d._id, structuredClone(d)); },
+    async updateOne(f, update, opts = {}) {
+      if (c.failWrites) throw new Error('database unreachable');
+      let existing = [...store.values()].find((d) => matches(d, f));
       let inserted = false;
-      if (!doc) {
+      if (!existing) {
         if (!opts.upsert) return { matchedCount: 0 };
-        doc = { _id: filter._id, ...structuredClone(update.$setOnInsert || {}) };
+        existing = { _id: f._id, ...structuredClone(update.$setOnInsert || {}) };
+        store.set(existing._id, existing);
         inserted = true;
-      } else if (!matches(doc)) {
-        return { matchedCount: 0 };
       }
-      doc = { ...doc, ...structuredClone(update.$set || {}) };
-      for (const [k, n] of Object.entries(update.$inc || {})) doc[k] = Number(doc[k] || 0) + n;
-      for (const k of Object.keys(update.$unset || {})) delete doc[k];
+      apply(existing, update);
       return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
     },
-    get doc() { return doc && structuredClone(doc); },
+    async deleteMany(f) { for (const [k, d] of [...store]) if (matches(d, f)) store.delete(k); },
+    async bulkWrite(ops) {
+      if (c.failWrites) throw new Error('database unreachable');
+      for (const op of ops) {
+        if (op.updateOne) await c.updateOne(op.updateOne.filter, op.updateOne.update, { upsert: op.updateOne.upsert });
+        if (op.deleteOne) for (const [k, d] of [...store]) if (matches(d, op.deleteOne.filter)) store.delete(k);
+      }
+    },
+    async createIndex() {},
+    all() { return [...store.values()].map((d) => structuredClone(d)); },
+    get(idValue) { const d = store.get(idValue); return d && structuredClone(d); },
+  };
+  return c;
+}
+
+const make = (dir, meta, files, extra = {}) => createWaAuthPersistence({
+  authDir: dir, id, mongoUri: 'mongodb://test', encryptionKey: key, collection: meta, filesCollection: files, logger: logger(), ...extra,
+});
+const put = (dir, relative, value) => {
+  const file = path.join(dir, relative);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+};
+const read = (dir, relative) => fs.readFileSync(path.join(dir, relative), 'utf8');
+const dbFile = (files, relative) => {
+  const d = files.get(`${id}:${relative}`);
+  return d ? decrypt(d.data, encryptionKey(key), `${id}:${relative}`).toString('utf8') : null;
+};
+// a key store that behaves like Baileys' multi-file auth state
+function diskKeyStore(dir) {
+  return {
+    async get() { return {}; },
+    async set(data) {
+      for (const [category, entries] of Object.entries(data)) {
+        for (const [keyId, value] of Object.entries(entries)) {
+          const file = path.join(dir, keyFileName(category, keyId));
+          if (value) await fsp.writeFile(file, JSON.stringify(value));
+          else await fsp.rm(file, { force: true });
+        }
+      }
+    },
   };
 }
+const cleanup = (...dirs) => dirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true }));
 
-async function putCredentials(directory, value) {
-  await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
-  await fsp.writeFile(path.join(directory, 'creds.json'), JSON.stringify(value), { mode: 0o600 });
-}
-
-test('AES-GCM encrypted payload decrypts and rejects tampering', () => {
-  const secret = encryptionKey(key);
-  const encrypted = encrypt(Buffer.from('private auth material'), secret);
-  assert.notEqual(encrypted.ciphertext, 'private auth material');
-  assert.equal(decrypt(encrypted, secret).toString(), 'private auth material');
-  encrypted.tag = Buffer.alloc(16).toString('base64');
-  assert.throws(() => decrypt(encrypted, secret));
-  assert.throws(() => encryptionKey('not-a-key'), /32-byte key/);
+test('AES-GCM files decrypt only with the right key and the right path', () => {
+  const k = encryptionKey(key);
+  const payload = encrypt(Buffer.from('secret'), k, 'bot:creds.json');
+  assert.equal(decrypt(payload, k, 'bot:creds.json').toString(), 'secret');
+  assert.throws(() => decrypt(payload, k, 'bot:other.json'), 'a file cannot be swapped for another path');
+  assert.throws(() => decrypt({ ...payload, ciphertext: Buffer.from('x').toString('base64') }, k, 'bot:creds.json'));
+  assert.ok(!JSON.stringify(payload).includes('secret'));
 });
 
-test('imports an existing local session into encrypted database without replacing it', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
+test('a login that exists only locally is imported into the database, encrypted', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    await putCredentials(directory, { registered: true, local: 'keep' });
-    await fsp.mkdir(path.join(directory, 'keys'), { mode: 0o700 });
-    await fsp.writeFile(path.join(directory, 'keys', 'pre-key-1.json'), '{"key":"present"}', { mode: 0o600 });
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    const result = await persistence.initialize();
+    put(dir, 'creds.json', { registered: true, me: 'x' }); put(dir, 'session-1.0.json', { s: 1 });
+    const p = make(dir, meta, files);
+    const result = await p.initialize();
     assert.equal(result.mode, 'local-imported');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'creds.json'))).local, 'keep');
-    assert.ok(collection.doc.payload.ciphertext);
-    assert.equal(collection.doc.payload.ciphertext.includes('keep'), false);
-    assert.equal(collection.doc.revision, 1);
-    assert.equal(fs.statSync(path.join(directory, '.wa-auth-db-revision')).mode & 0o777, 0o600);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    assert.equal(JSON.parse(dbFile(files, 'creds.json')).me, 'x');
+    assert.equal(JSON.parse(dbFile(files, 'session-1.0.json')).s, 1);
+    assert.ok(!JSON.stringify(files.all()).includes('"me":"x"'), 'nothing is stored in plain text');
+  } finally { cleanup(dir); }
 });
 
-test('an empty database record permits first-time pairing and later accepts the first credential snapshot', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
+test('REDEPLOY: an empty host restores every file from the database', async () => {
+  const first = tempDir(); const second = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    assert.equal((await persistence.initialize()).mode, 'empty');
-    await putCredentials(directory, { registered: true });
-    assert.equal(await persistence.persist(), true);
-    assert.equal(collection.doc.revision, 1);
-    assert.ok(collection.doc.payload.ciphertext);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
-test('treats a payload-less nonzero auth record as fresh pairing when no local creds exist', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection({ _id: id, revision: 4, updatedAt: new Date() });
-  try {
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    const result = await persistence.initialize();
-    assert.equal(result.mode, 'empty');
-    assert.equal(result.revision, 4);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-});
-
-test('restores the newest encrypted database snapshot before socket creation', async () => {
-  const directory = tempDir();
-  const payload = encrypt(Buffer.from(JSON.stringify({ format: 1, entries: {
-    'creds.json': Buffer.from('{"registered":true,"version":2}').toString('base64'),
-    'keys/signal-key.json': Buffer.from('{"key":"restored"}').toString('base64'),
-  } })), encryptionKey(key));
-  const collection = fakeCollection({ _id: id, revision: 7, payload, updatedAt: new Date() });
-  try {
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    const result = await persistence.initialize();
+    put(first, 'creds.json', { registered: true, id: 'abc' }); put(first, 'session-5.0.json', { chain: 'A' }); put(first, 'sender-key-g__u.json', { k: 'B' });
+    await make(first, meta, files).initialize();
+    // new container: nothing on disk
+    const logs = logger();
+    const p = make(second, meta, files, { logger: logs });
+    const result = await p.initialize();
     assert.equal(result.mode, 'database-restored');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'creds.json'))).version, 2);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'keys', 'signal-key.json'))).key, 'restored');
-    assert.equal(fs.readFileSync(path.join(directory, '.wa-auth-db-revision'), 'utf8'), '7');
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    assert.equal(read(second, 'creds.json'), read(first, 'creds.json'));
+    assert.equal(read(second, 'session-5.0.json'), read(first, 'session-5.0.json'));
+    assert.equal(read(second, 'sender-key-g__u.json'), read(first, 'sender-key-g__u.json'));
+    assert.ok(logs.lines.some((l) => /Restored encrypted Baileys auth/.test(l)));
+  } finally { cleanup(first, second); }
 });
 
-test('queues persisted Signal-key writes and snapshots their local file result', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
+test('DURABILITY: a key change is in the database before the write returns', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    await putCredentials(directory, { registered: true });
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await persistence.initialize();
-    const original = {
-      async get(type, ids) { return Object.fromEntries(ids.map((id) => [id, null])); },
-      async set(data) {
-        await fsp.mkdir(path.join(directory, 'keys'), { recursive: true, mode: 0o700 });
-        await fsp.writeFile(path.join(directory, 'keys', 'signal-key.json'), JSON.stringify(data), { mode: 0o600 });
-      },
+    put(dir, 'creds.json', { registered: true });
+    const p = make(dir, meta, files); await p.initialize();
+    const wrapped = p.wrapKeyStore(diskKeyStore(dir), () => true);
+    await wrapped.set({ session: { '123.0': { ratchet: 42 } }, 'sender-key': { 'grp::user': { key: 'k' } } });
+    // no flush, no waiting: the database already has both files
+    assert.equal(JSON.parse(dbFile(files, 'session-123.0.json')).ratchet, 42);
+    assert.equal(JSON.parse(dbFile(files, 'sender-key-grp--user.json')).key, 'k');
+    // and a restart right now restores exactly that state
+    const next = tempDir();
+    try {
+      const restored = await make(next, meta, files).initialize();
+      assert.equal(restored.mode, 'database-restored');
+      assert.equal(JSON.parse(read(next, 'session-123.0.json')).ratchet, 42);
+    } finally { cleanup(next); }
+  } finally { cleanup(dir); }
+});
+
+test('a removed key is removed from the database too', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    put(dir, 'creds.json', { registered: true });
+    const p = make(dir, meta, files); await p.initialize();
+    const wrapped = p.wrapKeyStore(diskKeyStore(dir), () => true);
+    await wrapped.set({ 'pre-key': { 7: { k: 1 } } });
+    assert.ok(dbFile(files, 'pre-key-7.json'));
+    await wrapped.set({ 'pre-key': { 7: null } });
+    assert.equal(dbFile(files, 'pre-key-7.json'), null);
+    assert.equal(fs.existsSync(path.join(dir, 'pre-key-7.json')), false);
+  } finally { cleanup(dir); }
+});
+
+test('a database outage never breaks key writes, and the keys are uploaded once it is back', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    put(dir, 'creds.json', { registered: true });
+    const logs = logger();
+    const p = make(dir, meta, files, { logger: logs }); await p.initialize();
+    const wrapped = p.wrapKeyStore(diskKeyStore(dir), () => true);
+    files.failWrites = true;
+    await wrapped.set({ session: { '9.0': { v: 'new' } } });   // must not throw
+    assert.equal(JSON.parse(read(dir, 'session-9.0.json')).v, 'new', 'the local copy is intact');
+    assert.ok(logs.errors.some((e) => /Could not save keys/.test(e)));
+    files.failWrites = false;
+    await p.persist();                                          // the periodic safety net
+    assert.equal(JSON.parse(dbFile(files, 'session-9.0.json')).v, 'new');
+  } finally { cleanup(dir); }
+});
+
+test('a local file newer than its database copy is kept (database was down), not overwritten', async () => {
+  const first = tempDir(); const second = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    put(first, 'creds.json', { registered: true }); put(first, 'session-1.0.json', { v: 'old' });
+    await make(first, meta, files).initialize();
+    // make the database copy look old
+    const doc = files.get(`${id}:session-1.0.json`);
+    await files.updateOne({ _id: doc._id }, { $set: { updatedAt: new Date(Date.now() - 3600 * 1000) } });
+    // a persistent disk holds a newer local version
+    put(second, 'creds.json', { registered: true }); put(second, 'session-1.0.json', { v: 'newer-local' });
+    const p = make(second, meta, files);
+    await p.initialize();
+    assert.equal(JSON.parse(read(second, 'session-1.0.json')).v, 'newer-local');
+    assert.equal(JSON.parse(dbFile(files, 'session-1.0.json')).v, 'newer-local', 'and it is uploaded again');
+  } finally { cleanup(first, second); }
+});
+
+test('an unfinished or corrupt creds.json never replaces the last good copy in the database', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    put(dir, 'creds.json', { registered: true, good: true });
+    const logs = logger();
+    const p = make(dir, meta, files, { logger: logs }); await p.initialize();
+    put(dir, 'creds.json', '{"registered": tru');               // a write cut off by a kill
+    await p.persist();
+    assert.equal(JSON.parse(dbFile(files, 'creds.json')).good, true);
+    assert.ok(logs.errors.some((e) => /creds\.json is not valid/.test(e)));
+  } finally { cleanup(dir); }
+});
+
+test('flush uploads changes made outside the key store (safety net at shutdown)', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    put(dir, 'creds.json', { registered: true });
+    const p = make(dir, meta, files); await p.initialize();
+    put(dir, 'creds.json', { registered: true, updated: 1 }); put(dir, 'app-state-sync-key-A.json', { a: 1 });
+    await p.flush();
+    assert.equal(JSON.parse(dbFile(files, 'creds.json')).updated, 1);
+    assert.ok(dbFile(files, 'app-state-sync-key-A.json'));
+  } finally { cleanup(dir); }
+});
+
+test('MIGRATION: an older single-snapshot login is converted to per-file storage', async () => {
+  const dir = tempDir(); const next = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
+  try {
+    const entries = {
+      'creds.json': Buffer.from(JSON.stringify({ registered: true, legacy: true })).toString('base64'),
+      'session-3.0.json': Buffer.from(JSON.stringify({ s: 3 })).toString('base64'),
     };
-    const wrapped = persistence.wrapKeyStore(original, () => true);
-    await wrapped.set({ 'pre-key': { key1: { private: 'private' } } });
-    // Snapshots are written in the background so they cannot stall message handling; wait for the queue.
-    await persistence.close();
-    assert.equal(collection.doc.revision, 2);
-    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
-    assert.match(Buffer.from(saved.entries['keys/signal-key.json'], 'base64').toString(), /pre-key/);
-    assert.equal(await wrapped.get('pre-key', ['key1']).then((value) => value.key1), null);
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    const payload = encrypt(Buffer.from(JSON.stringify({ format: 1, entries })), encryptionKey(key));
+    await meta.insertOne({ _id: id, revision: 7, payload, createdAt: new Date() });
+    const result = await make(dir, meta, files).initialize();
+    assert.equal(result.mode, 'migrated');
+    assert.equal(JSON.parse(read(dir, 'creds.json')).legacy, true);
+    assert.equal(JSON.parse(dbFile(files, 'session-3.0.json')).s, 3);
+    assert.equal(meta.get(id).layout, 'files-v1');
+    // the next boot uses the per-file copy
+    const again = await make(next, meta, files).initialize();
+    assert.equal(again.mode, 'database-restored');
+    assert.equal(JSON.parse(read(next, 'creds.json')).legacy, true);
+  } finally { cleanup(dir, next); }
 });
 
-test('database write failures keep local credentials intact and do not reject key updates', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection(null, true);
+test('first-time pairing: empty everywhere, then the new login is saved', async () => {
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    await putCredentials(directory, { registered: true, local: 'safe' });
-    const persistence = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await persistence.initialize();
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'creds.json'))).local, 'safe');
-    const wrapped = persistence.wrapKeyStore({ async get() { return {}; }, async set() { return undefined; } }, () => true);
-    await assert.doesNotReject(wrapped.set({ 'session': { key: { value: 1 } } }));
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    const p = make(dir, meta, files);
+    assert.equal((await p.initialize()).mode, 'empty');
+    put(dir, 'creds.json', { registered: true, fresh: true });
+    assert.equal(await p.persist(), true);
+    assert.equal(JSON.parse(dbFile(files, 'creds.json')).fresh, true);
+  } finally { cleanup(dir); }
 });
 
-test('compare-and-swap fences a stale worker instead of overwriting a newer revision', async () => {
-  const firstDir = tempDir();
-  const secondDir = tempDir();
-  const collection = fakeCollection();
+test('without a database the login stays local and nothing throws', async () => {
+  const dir = tempDir();
   try {
-    await putCredentials(firstDir, { registered: true, source: 'first' });
-    const first = createWaAuthPersistence({ authDir: firstDir, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await first.initialize();
-
-    await putCredentials(secondDir, { registered: true, source: 'second' });
-    const second = createWaAuthPersistence({ authDir: secondDir, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await second.initialize();
-    const newerRevision = collection.doc.revision;
-    const newerSnapshot = decrypt(collection.doc.payload, encryptionKey(key)).toString();
-
-    assert.equal(await first.persist(), false);
-    assert.equal(collection.doc.revision, newerRevision);
-    assert.equal(decrypt(collection.doc.payload, encryptionKey(key)).toString(), newerSnapshot);
-  } finally {
-    fs.rmSync(firstDir, { recursive: true, force: true });
-    fs.rmSync(secondDir, { recursive: true, force: true });
-  }
+    put(dir, 'creds.json', { registered: true });
+    const p = createWaAuthPersistence({ authDir: dir, id, mongoUri: '', logger: logger() });
+    assert.equal((await p.initialize()).mode, 'local');
+    const wrapped = p.wrapKeyStore(diskKeyStore(dir), () => true);
+    await wrapped.set({ session: { '1.0': { a: 1 } } });
+    assert.equal(await p.persist(), false);
+    assert.equal(await p.flush(), false);
+  } finally { cleanup(dir); }
 });
 
 test('reset clears local and database login once per token, then allows a fresh pairing', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
+  const dir = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    await putCredentials(directory, { registered: true, old: 'login' });
-    const first = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    await first.initialize();
-    assert.ok(collection.doc.payload.ciphertext);
-
-    const again = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    assert.equal(await again.reset('fresh-1'), true);
-    assert.equal(fs.existsSync(path.join(directory, 'creds.json')), false);
-    assert.equal(collection.doc.payload, undefined);
-    assert.equal(collection.doc.revision, 0);
-    assert.equal(collection.doc.resetToken, 'fresh-1');
-
-    const result = await again.initialize();
-    assert.equal(result.mode, 'empty');
-    await putCredentials(directory, { registered: true, fresh: 'login' });
-    assert.equal(await again.persist(), true);
-    assert.ok(collection.doc.payload.ciphertext);
-
-    // Same token on the next boot must NOT wipe the newly paired login.
-    const nextBoot = createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-    assert.equal(await nextBoot.reset('fresh-1'), false);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'creds.json'))).fresh, 'login');
-    assert.ok(collection.doc.payload.ciphertext);
-
-    // A different token wipes again.
-    assert.equal(await nextBoot.reset('fresh-2'), true);
-    assert.equal(collection.doc.payload, undefined);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+    put(dir, 'creds.json', { registered: true, old: true });
+    const p = make(dir, meta, files); await p.initialize();
+    assert.ok(dbFile(files, 'creds.json'));
+    assert.equal(await p.reset('fresh-1'), true);
+    assert.equal(fs.existsSync(path.join(dir, 'creds.json')), false);
+    assert.equal(files.all().length, 0);
+    assert.equal(meta.get(id).resetToken, 'fresh-1');
+    assert.equal((await p.initialize()).mode, 'empty');
+    put(dir, 'creds.json', { registered: true, fresh: true });
+    await p.persist();
+    const next = make(dir, meta, files);
+    assert.equal(await next.reset('fresh-1'), false, 'the same token does not wipe the new login');
+    assert.equal(JSON.parse(read(dir, 'creds.json')).fresh, true);
+    assert.equal(await next.reset('fresh-2'), true);
+    assert.equal(files.all().length, 0);
+  } finally { cleanup(dir); }
 });
 
-function makePersistence(directory, collection) {
-  return createWaAuthPersistence({ authDir: directory, id, mongoUri: 'mongodb://test', encryptionKey: key, collection, logger: logger() });
-}
-
 test('login lease: a second copy waits, takes over after release, and expired leases are taken', async () => {
-  const dirA = tempDir(); const dirB = tempDir();
-  const collection = fakeCollection();
+  const dirA = tempDir(); const dirB = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    const a = makePersistence(dirA, collection);
-    const b = makePersistence(dirB, collection);
+    const a = make(dirA, meta, files); const b = make(dirB, meta, files);
     assert.equal(await a.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
     let waitedFor = null;
-    assert.equal(await b.acquireLease({ pollMs: 5, maxWaitMs: 30, onWait: (holder) => { waitedFor = holder; } }), false);
-    assert.ok(waitedFor, 'the waiting copy is told who holds the login');
+    assert.equal(await b.acquireLease({ pollMs: 5, maxWaitMs: 30, onWait: (h) => { waitedFor = h; } }), false);
+    assert.ok(waitedFor);
     await a.releaseLease();
     assert.equal(await b.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
-    // b crashed without releasing: its lease expires and a can take over
-    await collection.updateOne({ _id: id }, { $set: { leaseUntil: new Date(Date.now() - 1000) } });
+    await meta.updateOne({ _id: id }, { $set: { leaseUntil: new Date(Date.now() - 1000) } });
     assert.equal(await a.acquireLease({ pollMs: 5, maxWaitMs: 0 }), true);
     await a.releaseLease();
-  } finally {
-    fs.rmSync(dirA, { recursive: true, force: true });
-    fs.rmSync(dirB, { recursive: true, force: true });
-  }
+  } finally { cleanup(dirA, dirB); }
 });
 
 test('login lease: two copies starting at the same moment, exactly one wins', async () => {
-  const dirA = tempDir(); const dirB = tempDir();
-  const collection = fakeCollection();
+  const dirA = tempDir(); const dirB = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    const a = makePersistence(dirA, collection);
-    const b = makePersistence(dirB, collection);
+    const a = make(dirA, meta, files); const b = make(dirB, meta, files);
     const results = await Promise.all([a.acquireLease({ maxWaitMs: 0 }), b.acquireLease({ maxWaitMs: 0 })]);
     assert.equal(results.filter(Boolean).length, 1);
-  } finally {
-    fs.rmSync(dirA, { recursive: true, force: true });
-    fs.rmSync(dirB, { recursive: true, force: true });
-  }
+  } finally { cleanup(dirA, dirB); }
 });
 
-test('a copy that was fenced takes over once the other writer has been silent, instead of staying locked out', async () => {
-  const firstDir = tempDir(); const secondDir = tempDir();
-  const collection = fakeCollection();
+test('the lease record never disturbs restoring the login (lease first, then restore)', async () => {
+  const first = tempDir(); const second = tempDir(); const meta = fakeCollection(); const files = fakeCollection();
   try {
-    await putCredentials(firstDir, { registered: true, source: 'first' });
-    const first = makePersistence(firstDir, collection);
-    await first.initialize();
-    await putCredentials(secondDir, { registered: true, source: 'second' });
-    const second = makePersistence(secondDir, collection);
-    await second.initialize();
-    // recent write by the other copy: stay out of its way
-    assert.equal(await first.persist(), false);
-    // the other copy went quiet a minute ago: take over
-    await collection.updateOne({ _id: id }, { $set: { updatedAt: new Date(Date.now() - 60 * 1000) } });
-    assert.equal(await first.persist(), true);
-    assert.equal(collection.doc.writerId, first.instanceId);
-    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
-    assert.equal(JSON.parse(Buffer.from(saved.entries['creds.json'], 'base64').toString()).source, 'first');
-  } finally {
-    fs.rmSync(firstDir, { recursive: true, force: true });
-    fs.rmSync(secondDir, { recursive: true, force: true });
-  }
-});
-
-test('flush saves the newest key writes before the process stops', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
-  try {
-    await putCredentials(directory, { registered: true });
-    const persistence = makePersistence(directory, collection);
-    await persistence.initialize();
-    const before = collection.doc.revision;
-    const wrapped = persistence.wrapKeyStore({ async get() { return {}; }, async set(data) {
-      await fsp.mkdir(path.join(directory, 'keys'), { recursive: true });
-      await fsp.writeFile(path.join(directory, 'keys', 'pre-key-9.json'), JSON.stringify(data), { mode: 0o600 });
-    } }, () => true);
-    await wrapped.set({ 'pre-key': { 9: { private: 'x' } } });
-    await persistence.flush();
-    assert.ok(collection.doc.revision > before);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test('key writes snapshot at most once per interval, and flush saves the newest state immediately', async () => {
-  const directory = tempDir();
-  const collection = fakeCollection();
-  const previous = process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS;
-  process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS = '60';
-  try {
-    await putCredentials(directory, { registered: true });
-    const persistence = makePersistence(directory, collection);
-    await persistence.initialize();
-    const base = collection.doc.revision;
-    const write = async (name) => {
-      const wrapped = persistence.wrapKeyStore({ async get() { return {}; }, async set(data) {
-        await fsp.mkdir(path.join(directory, 'keys'), { recursive: true });
-        await fsp.writeFile(path.join(directory, 'keys', `${name}.json`), JSON.stringify(data), { mode: 0o600 });
-      } }, () => true);
-      await wrapped.set({ 'pre-key': { 1: { private: name } } });
-    };
-    await write('first');
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(collection.doc.revision, base + 1, 'the first key write is saved right away');
-    await write('second');
-    await write('third');
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(collection.doc.revision, base + 1, 'the next key writes wait for the interval');
-    await persistence.flush();
-    assert.equal(collection.doc.revision, base + 2, 'flush saves everything that was waiting, in one snapshot');
-    const saved = JSON.parse(decrypt(collection.doc.payload, encryptionKey(key)).toString());
-    assert.ok(saved.entries['keys/third.json'], 'the newest key file is in the saved snapshot');
-    await persistence.close();
-  } finally {
-    if (previous === undefined) delete process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS;
-    else process.env.WA_AUTH_SNAPSHOT_INTERVAL_SECONDS = previous;
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+    put(first, 'creds.json', { registered: true, id: 'keep' });
+    await make(first, meta, files).initialize();
+    const p = make(second, meta, files);
+    assert.equal(await p.acquireLease({ maxWaitMs: 0 }), true);
+    assert.equal((await p.initialize()).mode, 'database-restored');
+    assert.equal(JSON.parse(read(second, 'creds.json')).id, 'keep');
+    await p.releaseLease();
+  } finally { cleanup(first, second); }
 });
