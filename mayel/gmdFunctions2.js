@@ -450,6 +450,7 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
     const revoked = new Map(); // ids of messages the sender deleted for everyone -> time
     const pending = new Set(); // chats with a reply already scheduled
     const autoSentIds = new Set(); // ids of our own auto replies (they are not the owner writing)
+    const handledCallIds = new Map(); // call offers already considered by this connection
     const markRevoked = (id) => {
         if (!id) return;
         const now = Date.now();
@@ -474,6 +475,25 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
         const n = Number(value || 0);
         if (!Number.isFinite(n) || n <= 0) return 0;
         return n > 1e12 ? n : n * 1000;
+    };
+    const callTimeMs = (call) => {
+        const value = call?.date || call?.timestamp || call?.time;
+        if (typeof value === "string" && Number.isNaN(Number(value))) {
+            const parsed = Date.parse(value);
+            return Number.isFinite(parsed) ? parsed : 0;
+        }
+        return messageTimeMs(value);
+    };
+    const isFreshCall = (call) => {
+        const at = callTimeMs(call);
+        return !at || (Date.now() - at <= 2 * 60000 && at - Date.now() <= 60000);
+    };
+    const rememberCall = (id) => {
+        const now = Date.now();
+        for (const [key, at] of handledCallIds) if (now - at > 10 * 60000) handledCallIds.delete(key);
+        if (!id || handledCallIds.has(id)) return false;
+        handledCallIds.set(id, now);
+        return true;
     };
 
     const sendSingleReply = async (jid, quoted) => {
@@ -506,7 +526,17 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
         if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
         for (const call of calls || []) {
             const jid = call?.from || call?.chatId || call?.remoteJid;
-            if (call?.status !== "offer" || !isPrivateChat(jid)) continue;
+            const callId = call?.id || call?.callId;
+            // Only an incoming, current, one-to-one offer may trigger a reply.
+            // WhatsApp can replay old offers after reconnecting, and some versions
+            // expose outgoing calls through the same event.
+            if (call?.status !== "offer"
+                || call?.fromMe === true
+                || call?.isCreatedByMe === true
+                || call?.isGroup === true
+                || !isPrivateChat(jid)
+                || !isFreshCall(call)
+                || !rememberCall(callId)) continue;
             try {
                 if (await sendSingleReply(jid)) console.log(`[AUTOREPLY] Replied to direct call from ${jid}`);
             } catch (error) {

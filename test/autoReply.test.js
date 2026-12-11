@@ -130,9 +130,13 @@ test("the saved message is first, followed by companion stages two and three", a
 
 test("direct calls get one reply but group calls are ignored", async () => {
     const bot = createBot({ AUTO_REPLY_MESSAGE: "Away" });
+    const now = Date.now();
     await bot.Prince.ev.emit("call", [
-        { id: "dm-call", status: "offer", from: "909@s.whatsapp.net" },
-        { id: "group-call", status: "offer", from: "123@g.us" },
+        { id: "dm-call", status: "offer", from: "909@s.whatsapp.net", date: now },
+        { id: "dm-call", status: "offer", from: "909@s.whatsapp.net", date: now },
+        { id: "outgoing-call", status: "offer", from: "808@s.whatsapp.net", fromMe: true, date: now },
+        { id: "group-call", status: "offer", from: "123@g.us", date: now },
+        { id: "stale-call", status: "offer", from: "707@s.whatsapp.net", date: now - 10 * 60 * 1000 },
     ]);
     assert.equal(bot.sent.length, 1);
     assert.equal(bot.sent[0].jid, "909@s.whatsapp.net");
