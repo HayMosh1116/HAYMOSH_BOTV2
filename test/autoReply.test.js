@@ -3,13 +3,23 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
+const persistedUsers = new Map();
+const autoReplyStore = {
+    async getUser(jid) { return persistedUsers.get(jid) || null; },
+    async markReplied(jid, at) {
+        const current = persistedUsers.get(jid) || {};
+        persistedUsers.set(jid, { ...current, lastRepliedAt: new Date(at) });
+        return true;
+    },
+};
+
 const source = fs.readFileSync(require.resolve("../mayel/gmdFunctions2"), "utf8");
 const start = source.indexOf("const autoReplyState = {");
 const end = source.indexOf("\n// ---- end auto reply ----", start);
 assert.ok(start >= 0 && end > start, "auto reply implementation must exist");
 const { PrinceAutoReply, buildCompanionMessage } = vm.runInNewContext(
     `${source.slice(start, end)}\n({ PrinceAutoReply, buildCompanionMessage });`,
-    { console, global: {}, require, setTimeout, clearTimeout, Date, Math, Number, String, Object, Array, Set, Map, JSON },
+    { console, global: {}, require, autoReplyStore, setTimeout, clearTimeout, Date, Math, Number, String, Object, Array, Set, Map, JSON },
 );
 
 const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -20,12 +30,15 @@ function createBot(settings = {}) {
     const Prince = {
         ev: {
             on(event, handler) { handlers.set(event, [...(handlers.get(event) || []), handler]); },
-            async emit(event, payload) { await Promise.all((handlers.get(event) || []).map((h) => h(payload))); },
+            async emit(event, payload) {
+                await Promise.all((handlers.get(event) || []).map((h) => h(payload)));
+                await wait(5);
+            },
         },
         async sendMessage(jid, content, options) { sent.push({ jid, content, options }); },
     };
     const all = { AUTO_REPLY: "on", AUTO_REPLY_DELAY_SECONDS: "0", AUTO_REPLY_ACTIVE_HOURS: "0", ...settings };
-    PrinceAutoReply(Prince, { getSetting: (key, fallback) => all[key] ?? fallback, config: { AUTO_REPLY: "false", CHATBOT: "false" }, getPrefix: () => "." });
+    PrinceAutoReply(Prince, { getSetting: (key, fallback) => all[key] ?? fallback, setSetting: () => true, config: { AUTO_REPLY: "false", CHATBOT: "false" }, getPrefix: () => "." });
     return { Prince, sent, handlers };
 }
 
@@ -98,7 +111,7 @@ test("a message deleted before the reply is sent gets no answer", async () => {
     assert.equal(bot.sent.length, 0);
 });
 
-test("the companion replies only after the auto reply, only when enabled", async () => {
+test("follow-up messages do not trigger a second auto-reply", async () => {
     const jid = "808@s.whatsapp.net";
     const bot = createBot({ AUTO_REPLY_FUNC: "on", AUTO_REPLY_FUNC_DELAY_SECONDS: "0", AUTO_REPLY_FUNC_GAP_SECONDS: "0" });
     await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("c-1", jid, "hello")] });
@@ -106,10 +119,15 @@ test("the companion replies only after the auto reply, only when enabled", async
     assert.equal(bot.sent.length, 1);
     await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("c-2", jid, "are you there")] });
     await wait();
-    assert.equal(bot.sent.length, 2);
-    assert.match(bot.sent[1].content.text, /╭━/);
+    assert.equal(bot.sent.length, 1);
 });
 
-test("companion messages exist for every stage", () => {
-    for (const stage of [1, 2, 3]) assert.match(buildCompanionMessage(stage, { personName: "Ada" }), /╭━[\s\S]*╯/);
+test("direct calls get one reply but group calls are ignored", async () => {
+    const bot = createBot({ AUTO_REPLY_MESSAGE: "Away" });
+    await bot.Prince.ev.emit("call", [
+        { id: "dm-call", status: "offer", from: "909@s.whatsapp.net" },
+        { id: "group-call", status: "offer", from: "123@g.us" },
+    ]);
+    assert.equal(bot.sent.length, 1);
+    assert.equal(bot.sent[0].jid, "909@s.whatsapp.net");
 });

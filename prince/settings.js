@@ -13,6 +13,18 @@ function formatBoolDisplay(val) {
   return val === "true" ? "ON" : "OFF";
 }
 
+function parseHours(value) {
+  const input = String(value || "").trim().toLowerCase();
+  const match = input.match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$/);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2] || "h";
+  const hours = /^(m|min|mins|minute|minutes)$/.test(unit)
+    ? amount / 60
+    : /^(d|day|days)$/.test(unit) ? amount * 24 : amount;
+  return Number.isFinite(hours) && hours >= 1 / 60 && hours <= 720 ? hours : null;
+}
+
 function isSettingEnabled(val) {
   if (!val) return false;
   const v = String(val).toLowerCase().trim();
@@ -217,8 +229,8 @@ gmd(
         `Message: ${msg || "_default message_"}\n\n` +
         `Use *.setautoreply on* or *.setautoreply off*\n` +
         `Change the message with *.setautoreplymsg your text*\n` +
-        `Companion replies: *${/^(true|on)$/i.test(String(getSetting("AUTO_REPLY_FUNC", "false"))) ? "ON" : "OFF"}* (*.setautoreplyfunc*)\n` +
-        `_Only people who message you first in a private chat get the reply, once every 6 hours. Chats you have written in during the last 24 hours are skipped._`
+        `Reply time: *${getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")} hour(s)* (*.setautoreplytime*)\n` +
+        `_Only people who message you first in a private chat get one saved reply per cooldown. Chats you have written in during the last 24 hours are skipped._`
       );
     }
     try {
@@ -240,11 +252,52 @@ gmd(
 
 gmd(
   {
+    pattern: "setautoreplytime",
+    aliases: ["autoreplytime"],
+    react: "⏱️",
+    category: "owner",
+    description: "Set how often each DM can receive auto-reply",
+  },
+  async (from, Prince, conText) => {
+    const { q, reply, react, isSuperUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    const hours = parseHours(q);
+    if (!hours) return reply(`⏱️ Current auto-reply time: *${getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")} hour(s)*\n\nUse: *.setautoreplytime 6h*\nAccepted range: 1 minute to 30 days.`);
+    setSetting("AUTO_REPLY_COOLDOWN_HOURS", String(hours));
+    await react("✅");
+    await reply(`✅ Auto-reply time saved: *${hours} hour(s)* per person.`);
+  },
+);
+
+gmd(
+  {
+    pattern: "resetautoreplytime",
+    aliases: ["resetautoreply", "autoreplyreset"],
+    react: "🔄",
+    category: "owner",
+    description: "Reset all auto-reply cooldowns so timing starts fresh",
+  },
+  async (from, Prince, conText) => {
+    const { reply, react, isSuperUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    try {
+      const { resetAutoReplyState } = require("../mayel/gmdFunctions2");
+      resetAutoReplyState();
+      await react("✅");
+      await reply("✅ Auto-reply cooldowns reset. Every user can receive a fresh reply now.");
+    } catch (error) {
+      await reply(`❌ Could not reset auto-reply time: ${error.message}`);
+    }
+  },
+);
+
+gmd(
+  {
     pattern: "setautoreplyfunc",
     aliases: ["autoreplyfunc", "setautoreplycompanion"],
     react: "💜",
     category: "owner",
-    description: "Turn the auto reply companion (3 friendly replies) on or off",
+    description: "Keep the legacy companion setting disabled; auto-reply sends one message only",
   },
   async (from, Prince, conText) => {
     const { q, reply, react, isSuperUser } = conText;
@@ -265,14 +318,18 @@ gmd(
       return reply(
         `*AUTO REPLY COMPANION*\n\nStatus: *${currentOn ? "ON" : "OFF"}*\n` +
         `Names: *${getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX")}* and *${getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY")}*\n\n` +
-        `After the auto reply, a person who writes again gets up to 3 replies: two friendly ones, then a goodbye. Nothing more after that.\n\n` +
-        `Use *.setautoreplyfunc on* or *.setautoreplyfunc off*\n` +
+        `Companion follow-up replies are removed. Auto-reply sends one message only.\n\n` +
+        `Use *.setautoreplyfunc off* (kept for compatibility)\n` +
         `Change the names with *.setautoreplynames BOT_NAME | OWNER_NAME*\n` +
         `_It only works while *.setautoreply* is ON._` +
         (preview ? `\n\n*Example of the first reply:*\n${preview}` : "")
       );
     }
-    if ((value === "true") === currentOn) {
+    if (value === "true") {
+      setSetting("AUTO_REPLY_FUNC", "false");
+      return reply("ℹ️ Companion follow-up replies were removed. Use *.setautoreplymsg* to control the single auto-reply message.");
+    }
+    if ((value === "false") === !currentOn) {
       return reply(`⚠️ Auto reply companion is already: *${currentOn ? "ON" : "OFF"}*`);
     }
     setSetting("AUTO_REPLY_FUNC", value);

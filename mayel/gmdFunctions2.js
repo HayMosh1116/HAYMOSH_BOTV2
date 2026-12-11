@@ -7,6 +7,7 @@ const { getSetting, addWarning, resetWarnings } = require("./gmdSudoUtil");
 const logger = require("prince-baileys/lib/Utils/logger").default.child({});
 const { isJidGroup, downloadMediaMessage, getContentType } = require("prince-baileys");
 const mediaCache = require("./mediaCache");
+const autoReplyStore = require("./autoReplyStore");
 const { isProtectedDeveloperAsync } = require("./developerProtection");
 
 const {
@@ -301,6 +302,7 @@ const PrinceAntiEdit = async (Prince, info) => {
 // ("AUTO_REPLY_STATE"). That database is restored from the online database on every start,
 // so reconnects, redeploys and moving to another host never reset the cooldown.
 const autoReplyState = { loaded: false, replied: {}, owner: {}, func: {}, timer: null, setSetting: null };
+const autoReplyInstalled = new WeakSet();
 
 function loadAutoReplyState(getSetting) {
     if (autoReplyState.loaded) return autoReplyState;
@@ -348,6 +350,13 @@ function saveAutoReplyStateSoon() {
 
 // Called when the process stops, so the newest state is saved before the next deployment.
 function flushAutoReplyState() {
+    return saveAutoReplyStateNow();
+}
+
+function resetAutoReplyState() {
+    autoReplyState.replied = {};
+    autoReplyState.owner = {};
+    autoReplyState.func = {};
     return saveAutoReplyStateNow();
 }
 
@@ -425,6 +434,8 @@ function personalizeAutoReply(message, personName, callName = true) {
 }
 
 function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) {
+    if (!Prince?.ev || autoReplyInstalled.has(Prince)) return;
+    autoReplyInstalled.add(Prince);
     if (typeof setSetting === "function") autoReplyState.setSetting = setSetting;
     global.PRINCE_AUTOREPLY_FUNC = true;
     const state = loadAutoReplyState(getSetting);
@@ -453,6 +464,54 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
         .reduce((best, e) => (Number(e.n) > best.n ? { n: Number(e.n), t: Number(e.t) || 0 } : best), { n: 0, t: 0 });
     const cooldownMs = () => Math.max(1, Number(getSetting("AUTO_REPLY_COOLDOWN_HOURS", "6")) || 6) * 3600000;
     const activeMs = () => Math.max(0, Number(getSetting("AUTO_REPLY_ACTIVE_HOURS", "24")) || 0) * 3600000;
+    const messageTimeMs = (value) => {
+        if (value && typeof value === "object" && typeof value.toNumber === "function") value = value.toNumber();
+        else if (value && typeof value === "object" && Number.isFinite(Number(value.low))) {
+            const high = Number(value.high || 0);
+            value = high * 4294967296 + (Number(value.low) >>> 0);
+        }
+        const n = Number(value || 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return n > 1e12 ? n : n * 1000;
+    };
+
+    const sendSingleReply = async (jid, quoted) => {
+        const keys = [...new Set([jid, quoted?.key?.remoteJidAlt, quoted?.key?.senderPn].filter((k) => typeof k === "string" && isPrivateChat(k)))];
+        const now = Date.now();
+        if (!keys.length || lastOf(state.owner, keys) >= now - activeMs()) return false;
+        if (lastOf(state.replied, keys) > 0 && now - lastOf(state.replied, keys) < cooldownMs()) return false;
+        if (pending.has(jid)) return false;
+        pending.add(jid);
+        try {
+            const savedUser = await autoReplyStore.getUser(jid).catch(() => null);
+            const custom = String(savedUser?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+            const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+            const autoId = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
+            autoSentIds.add(autoId);
+            if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
+            await Prince.sendMessage(jid, { text }, quoted ? { quoted, messageId: autoId } : { messageId: autoId });
+            for (const k of keys) state.replied[k] = now;
+            for (const k of keys) state.func[k] = { n: 0, t: now };
+            await autoReplyStore.markReplied(jid, now).catch(() => false);
+            saveAutoReplyStateNow();
+            return true;
+        } finally {
+            pending.delete(jid);
+        }
+    };
+
+    Prince.ev.on("call", async (calls) => {
+        if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
+        for (const call of calls || []) {
+            const jid = call?.from || call?.chatId || call?.remoteJid;
+            if (call?.status !== "offer" || !isPrivateChat(jid)) continue;
+            try {
+                if (await sendSingleReply(jid)) console.log(`[AUTOREPLY] Replied to direct call from ${jid}`);
+            } catch (error) {
+                console.error("Auto-reply call error:", error.message);
+            }
+        }
+    });
 
     Prince.ev.on("messages.upsert", async ({ messages, type }) => {
         for (const m of messages || []) {
@@ -469,7 +528,12 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                 if (m.messageStubType) continue; // system events are not conversations
 
                 // The same person can appear under a phone-number JID and a LID: use both.
-                const keys = [jid, m.key.remoteJidAlt].filter((k) => typeof k === "string" && k);
+                const keys = [...new Set([
+                    jid,
+                    m.key.remoteJidAlt,
+                    m.key.senderPn,
+                    m.key.participantPn,
+                ].filter((k) => typeof k === "string" && isPrivateChat(k)))];
 
                 // Remember when the owner writes in a chat: that conversation is not new.
                 if (m.key.fromMe) {
@@ -493,10 +557,11 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                 if (!trigger) continue;
 
                 // Fresh messages only (WhatsApp can deliver old ones late after a reconnect).
-                const sentAt = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0) * 1000;
-                if (!sentAt || Date.now() - sentAt > 2 * 60 * 1000) continue;
+                const sentAt = messageTimeMs(m.messageTimestamp);
+                const freshnessMs = Math.max(1, Number(getSetting("AUTO_REPLY_FRESH_MINUTES", "10")) || 10) * 60000;
+                if (!sentAt || Date.now() - sentAt > freshnessMs || sentAt - Date.now() > 2 * 60000) continue;
 
-                const body = content.conversation || content.extendedTextMessage?.text || "";
+                const body = real.conversation || real.extendedTextMessage?.text || "";
                 const prefix = String((getPrefix && getPrefix()) || "");
                 if (prefix && body.trim().startsWith(prefix)) continue; // a command, not a chat
 
@@ -504,53 +569,9 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                 const lastRep = lastOf(state.replied, keys);
                 const inCycle = lastRep > 0 && now - lastRep < cooldownMs();
 
-                // Someone who already got the auto reply writes again: the optional companion
-                // replies (.setautoreplyfunc on), at most FUNC_MAX_REPLIES per auto reply.
+                // One auto-reply per configured cooldown. Companion follow-up replies were
+                // intentionally removed; use AUTO_REPLY_MESSAGE for the single saved reply.
                 if (inCycle) {
-                    if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) continue;
-                    if (pending.has(jid) || revoked.has(m.key.id)) continue;
-                    if (lastOf(state.owner, keys) >= lastRep) continue; // the owner took over this chat
-                    const progress = funcProgress(keys);
-                    if (progress.n >= FUNC_MAX_REPLIES) continue;
-                    pending.add(jid);
-                    // One reply per burst of messages: wait, then answer once.
-                    const gapMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_GAP_SECONDS", "20"))) * 1000;
-                    const minMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_DELAY_SECONDS", "5"))) * 1000;
-                    const waitMs = Math.min(30000, Math.max(minMs, gapMs - (now - Math.max(lastRep, progress.t))));
-                    const followId = m.key.id;
-                    setTimeout(async () => {
-                        try {
-                            if (revoked.has(followId)) return;
-                            if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
-                            if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) return;
-                            const t = Date.now();
-                            const repNow = lastOf(state.replied, keys);
-                            if (!(repNow > 0 && t - repNow < cooldownMs())) return; // that auto reply cycle ended
-                            if (lastOf(state.owner, keys) >= repNow) return; // the owner took over
-                            const pr = funcProgress(keys);
-                            if (pr.n >= FUNC_MAX_REPLIES) return;
-                            const stage = pr.n + 1;
-                            const text = buildCompanionMessage(stage, {
-                                botName: getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX"),
-                                ownerName: getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY"),
-                                personName: m.pushName,
-                            });
-                            // Count it and save it BEFORE sending, so a restart cannot repeat it.
-                            for (const k of keys) state.func[k] = { n: stage, t };
-                            saveAutoReplyStateNow();
-                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("composing", jid); } catch (_) {}
-                            const id = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
-                            autoSentIds.add(id);
-                            if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
-                            await Prince.sendMessage(jid, { text }, { quoted: m, messageId: id });
-                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("paused", jid); } catch (_) {}
-                            console.log(`[AUTOREPLY] Companion reply ${stage}/${FUNC_MAX_REPLIES} sent to ${jid}`);
-                        } catch (e) {
-                            console.error("Auto-reply companion error:", e.message);
-                        } finally {
-                            pending.delete(jid);
-                        }
-                    }, waitMs);
                     continue;
                 }
 
@@ -575,19 +596,21 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                         if (t - lastOf(state.owner, keys) < activeMs()) return;
                         if (t - lastOf(state.replied, keys) < cooldownMs()) return;
 
-                        // Record the answer BEFORE sending, and save it right away.
-                        for (const k of keys) state.replied[k] = t;
-                        for (const k of keys) state.func[k] = { n: 0, t };
-                        saveAutoReplyStateNow();
-
-                        const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
+                        const savedUser = await autoReplyStore.getUser(jid).catch(() => null);
+                        const custom = String(savedUser?.message || getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
                         const baseText = custom || "I'm not available right now. I'll reply as soon as I can.";
                         const text = personalizeAutoReply(baseText, m.pushName, !/^(false|off)$/i.test(String(getSetting("AUTO_REPLY_CALL_NAME", "true"))));
                         const autoId = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
                         autoSentIds.add(autoId);
                         if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
                         await Prince.sendMessage(jid, { text }, { quoted: m, messageId: autoId });
-                        const at = new Date((Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0)) * 1000).toISOString().slice(11, 19);
+                        // Save only after a successful send, so a transient WhatsApp error
+                        // does not silently consume this user's cooldown.
+                        for (const k of keys) state.replied[k] = t;
+                        for (const k of keys) state.func[k] = { n: 0, t };
+                        await autoReplyStore.markReplied(jid, t).catch(() => false);
+                        saveAutoReplyStateNow();
+                        const at = new Date(sentAt).toISOString().slice(11, 19);
                         console.log(`[AUTOREPLY] Replied to ${jid} (name: ${m.pushName || "unknown"}) after their ${trigger}, message id ${triggerId}, sent at ${at} UTC`);
                     } catch (e) {
                         console.error("Auto-reply error:", e.message);
@@ -819,6 +842,6 @@ async function handlePlainReveal(Prince, ms) {
 
 module.exports = {
     logger, emojis, PrinceAutoReact, PrinceTechApi, PrinceApiKey, PrinceAntiLink,
-    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, buildCompanionMessage, personalizeAutoReply, toBoldItalic, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
+    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, resetAutoReplyState, buildCompanionMessage, personalizeAutoReply, toBoldItalic, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
     PrinceAnticall, PrinceViewOnce, getViewOnceContent,
 };
