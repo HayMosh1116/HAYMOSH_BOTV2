@@ -159,6 +159,21 @@ let loopLagMax = 0;
     }, 1000);
     if (lagTimer.unref) lagTimer.unref();
 }
+// "No sessions" means the bot has no encryption session with that WhatsApp number yet. That is
+// common right after a re-pair or a restore, and the first message to such a number fails.
+// Rebuild the session (force-fetch its keys) and try once more. Groups are left alone.
+async function sendWithSessionRepair(Prince, jids, send) {
+    try {
+        return await send();
+    } catch (error) {
+        const text = String(error?.message || error);
+        const targets = (jids || []).filter((j) => typeof j === "string" && /@(s\.whatsapp\.net|lid)$/.test(j));
+        if (!/no sessions?\b|no open session/i.test(text) || !targets.length) throw error;
+        console.log("[WA] No encryption session with that number yet; rebuilding it and trying once more.");
+        if (typeof Prince.assertSessions === "function") await Prince.assertSessions(targets, true);
+        return await send();
+    }
+}
 const ownSentIds = new Map(); // ids of messages this bot sent itself -> time
 function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = Date.now(), isOwnSent = (id) => ownSentIds.has(id)) {
     if (type === "notify") return deduper.filterNotify(messages, type, now);
@@ -732,7 +747,7 @@ async function startPrince() {
             const messageId = options?.messageId || ("3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase());
             ownSentIds.set(messageId, Date.now());
             if (ownSentIds.size > 2000) ownSentIds.delete(ownSentIds.keys().next().value);
-            const sent = await rawSendMessage(remoteJid, normalizedContent, { ...(options || {}), messageId });
+            const sent = await sendWithSessionRepair(Prince, [remoteJid], () => rawSendMessage(remoteJid, normalizedContent, { ...(options || {}), messageId }));
             // Keep every outgoing message so WhatsApp retry requests can be
             // answered (prevents "Waiting for this message" in DMs/self-chat).
             try { if (sent?.key?.id && sent.message && store) store.saveMessage(sent.key.remoteJid || remoteJid, sent); } catch (_) {}
@@ -2141,7 +2156,7 @@ async function startPrince() {
                 }
                 pairingHandshakeReady = false;
                 heartbeatConnection = "Connected";
-                console.log(`[BOT] Build r15 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
+                console.log(`[BOT] Build r17 | Modes - anti-delete: ${getSetting("ANTIDELETE", antiDelete)} | anti-edit: ${getSetting("ANTIEDIT", process.env.ANTIEDIT || "off")} | auto reply: ${getSetting("AUTO_REPLY", config.AUTO_REPLY || "false")} | bot mode: ${getSetting("BOT_MODE", botMode || "private")}`);
                 if (persistenceConfigured) {
                     waAuthPersistence.persist(() => Prince === thisPrince).then((saved) => {
                         console.log(saved
@@ -2667,6 +2682,7 @@ setTimeout(async () => {
             }
         }
         await waAuthPersistence.initialize();
+        waAuthPersistence.startReconcileTimer();
     } catch (error) {
         const localCredsExist = await require("fs/promises").access(require("path").join(sessionDir, "creds.json")).then(() => true, () => false);
         console.error("[WA-AUTH] Encrypted database restore unavailable:", error?.message || error);
