@@ -5,7 +5,8 @@
   "main": "./index.js",
   "type": "commonjs",
   "engines": {
-    "node": "22.x"
+    "node": "22.x",
+    "npm": "10.9.9"
   },
   "scripts": {
     "start": "node index.js",
@@ -76,10 +77,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Mayelprincel/PRINCE-MDXI.git"
+    "url": "git+https://github.com/HayMosh1116/HAYWHY_BOTV2.git"
   },
   "bugs": {
-    "url": "https://github.com/Mayelprince/PRINCE-MDXI/issues"
+    "url": "https://github.com/HayMosh1116/HAYWHY_BOTV2/issues"
   },
-  "homepage": "https://github.com/Mayelprince/PRINCE-MDXI#readme"
+  "homepage": "https://github.com/HayMosh1116/HAYWHY_BOTV2#readme"
 }
