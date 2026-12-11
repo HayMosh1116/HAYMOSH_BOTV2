@@ -292,6 +292,33 @@ gmd(
 
 gmd(
   {
+    pattern: "setautoreplycallname",
+    aliases: ["autoreplycallname", "setautoreplyname"],
+    react: "💜",
+    category: "owner",
+    description: "Turn on or off calling people by name in the auto reply",
+  },
+  async (from, Prince, conText) => {
+    const { q, reply, react, isSuperUser } = conText;
+    if (!isSuperUser) return reply("❌ Owner Only Command!");
+    const value = parseBooleanInput(q);
+    const currentOn = !/^(false|off)$/i.test(String(getSetting("AUTO_REPLY_CALL_NAME", "true")));
+    if (!value || !["true", "false"].includes(value)) {
+      return reply(
+        `*CALL PEOPLE BY NAME*\n\nStatus: *${currentOn ? "ON" : "OFF"}*\n\n` +
+        `ON: the auto reply starts with the person's name (or uses *{name}* where you put it in your message). The companion replies always use their name.\n\n` +
+        `Use *.setautoreplycallname on* or *.setautoreplycallname off*`
+      );
+    }
+    if ((value === "true") === currentOn) return reply(`⚠️ Calling people by name is already: *${currentOn ? "ON" : "OFF"}*`);
+    setSetting("AUTO_REPLY_CALL_NAME", value);
+    await react("✅");
+    await reply(`✅ Calling people by name set to: *${value === "true" ? "ON" : "OFF"}*`);
+  },
+);
+
+gmd(
+  {
     pattern: "setautoreplynames",
     aliases: ["autoreplynames"],
     react: "💜",
@@ -331,12 +358,21 @@ gmd(
     const text = (q || "").trim();
     if (!text) {
       const current = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-      return reply(`💬 *Auto reply message*\n\n${current || "_Default message in use_"}\n\nUse: *.setautoreplymsg your message*`);
+      return reply(`💬 *Auto reply message*\n\n${current || "_Default message in use_"}\n\nUse: *.setautoreplymsg your message*\nPut *{name}* where the person's name should go.`);
     }
     if (text.length > 1000) return reply("❌ The message is too long (maximum 1000 characters).");
     setSetting("AUTO_REPLY_MESSAGE", text);
     await react("✅");
-    await reply("✅ Auto reply message saved.");
+    let preview = "";
+    try {
+      const callName = !/^(false|off)$/i.test(String(getSetting("AUTO_REPLY_CALL_NAME", "true")));
+      preview = require("../mayel/gmdFunctions2").personalizeAutoReply(text, "Mahmoud", callName);
+    } catch (_) {}
+    await reply(
+      "✅ Auto reply message saved." +
+      (/\{name\}/i.test(text) ? "" : "\nIt starts with the person's name. Put *{name}* in your message to choose where the name goes.") +
+      (preview ? `\n\n*Example for someone called Mahmoud:*\n${preview}` : "")
+    );
   },
 );
 
