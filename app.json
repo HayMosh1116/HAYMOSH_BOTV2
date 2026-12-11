@@ -62,6 +62,10 @@
     "WA_AUTH_ENCRYPTION_KEY": {
       "description": "Dedicated 32-byte key for encrypted MongoDB WhatsApp auth snapshots; store as a secret and back it up securely",
       "required": false
+    },
+    "WA_AUTH_ID": {
+      "description": "Stable unique identity for this bot's encrypted WhatsApp auth record; keep unchanged across redeploys",
+      "required": false
     }
   }
 }

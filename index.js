@@ -280,9 +280,14 @@ let reconnectAppendWindow = null;
 const { createWaAuthPersistence } = require("./mayel/waAuthPersistence");
 const cloudSync = require("./mayel/cloudSync");
 const persistenceConfigured = Boolean(process.env.MONGODB_URI || config.MONGODB_URI);
+// Keep the WhatsApp auth record stable across redeploys even if the owner number
+// or display settings change. WA_AUTH_ID is the strongest choice; BOT_ID is a
+// convenient per-bot identity for hosts that already configure it. The owner-key
+// fallback preserves compatibility with existing deployments.
+const waAuthId = String(process.env.WA_AUTH_ID || process.env.BOT_ID || cloudSync.botKey()).trim();
 const waAuthPersistence = createWaAuthPersistence({
     authDir: require("./mayel/authDir").authDir,
-    id: cloudSync.botKey(),
+    id: waAuthId,
     dbName: config.MONGODB_DB || process.env.MONGODB_DB || "haymosh_bot",
     mongoUri: process.env.MONGODB_URI || config.MONGODB_URI,
 });
@@ -2688,7 +2693,8 @@ setTimeout(async () => {
                 console.error("[WA-AUTH] RESET_WA_SESSION failed:", error?.message || error);
             }
         }
-        await waAuthPersistence.initialize();
+        const authResult = await waAuthPersistence.initialize();
+        console.log(`[WA-AUTH] Auth storage identity: ${waAuthId}; mode: ${authResult?.mode || "unknown"}; revision: ${authResult?.revision ?? 0}.`);
         waAuthPersistence.startReconcileTimer();
     } catch (error) {
         const localCredsExist = await require("fs/promises").access(require("path").join(sessionDir, "creds.json")).then(() => true, () => false);
