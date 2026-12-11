@@ -951,7 +951,7 @@ async function startPrince() {
         // ---- end anti-edit ----
 
         // ---- anti-delete ----
-        const handledDeletes = new Map(); // deleted message id -> time (one alert per deletion)
+        const handledDeletes = new Map(); // chat + deleted message id -> time (one alert per deletion)
         let lastDeleteNoteAt = 0;
         const deleteNote = (text) => {
             if (Date.now() - lastDeleteNoteAt < 5000) return;
@@ -974,8 +974,9 @@ async function startPrince() {
                 if (!chatJid || !deletedId) return;
                 const now = Date.now();
                 for (const [k, t] of handledDeletes) if (now - t > 120000) handledDeletes.delete(k);
-                if (handledDeletes.has(deletedId)) return;
-                handledDeletes.set(deletedId, now);
+                const deleteKey = `${chatJid}|${deletedId}`;
+                if (handledDeletes.has(deleteKey)) return;
+                handledDeletes.set(deleteKey, now);
 
                 const mode = String(getSetting("ANTIDELETE", antiDelete)).toLowerCase();
                 const isGroup = chatJid.endsWith("@g.us");
@@ -1054,7 +1055,8 @@ async function startPrince() {
                 const { key } = ms;
                 if (!key?.remoteJid) return;
                 if (key.remoteJid === "status@broadcast") return;
-                const isDeleteProtocol = ms.message?.protocolMessage?.type === 0;
+                const protocolType = ms.message?.protocolMessage?.type;
+                const isDeleteProtocol = protocolType === 0 || protocolType === "0" || protocolType === "REVOKE";
                 // A group admin deletion can arrive as fromMe on some
                 // multi-device sessions. Process delete protocols first;
                 // ordinary messages sent by the bot are still ignored below.
@@ -1129,11 +1131,15 @@ async function startPrince() {
                     }
                     // A deletion for everyone can also arrive as an update (stub type REVOKE = 1).
                     const stub = u?.update?.messageStubType;
-                    if (key?.id && key.remoteJid && !key.fromMe && (stub === 1 || stub === "REVOKE")) {
+                    const deletedKey = u?.update?.key || key;
+                    // The carrier update can be marked fromMe even when another
+                    // participant's message was deleted. Check the deleted key,
+                    // not only the carrier key, before ignoring an event.
+                    if (key?.id && (key.remoteJid || deletedKey?.remoteJid) && !deletedKey?.fromMe && (stub === 1 || stub === "1" || stub === "REVOKE")) {
                         await processDelete({
-                            chatJid: key.remoteJid,
+                            chatJid: key.remoteJid || deletedKey.remoteJid,
                             deletedId: key.id,
-                            carrierKey: u.update.key || key,
+                            carrierKey: deletedKey,
                             deleterPushName: undefined,
                         });
                         continue;
