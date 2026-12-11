@@ -111,7 +111,7 @@ test("a message deleted before the reply is sent gets no answer", async () => {
     assert.equal(bot.sent.length, 0);
 });
 
-test("follow-up messages do not trigger a second auto-reply", async () => {
+test("the saved message is first, followed by companion stages two and three", async () => {
     const jid = "808@s.whatsapp.net";
     const bot = createBot({ AUTO_REPLY_FUNC: "on", AUTO_REPLY_FUNC_DELAY_SECONDS: "0", AUTO_REPLY_FUNC_GAP_SECONDS: "0" });
     await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("c-1", jid, "hello")] });
@@ -119,7 +119,13 @@ test("follow-up messages do not trigger a second auto-reply", async () => {
     assert.equal(bot.sent.length, 1);
     await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("c-2", jid, "are you there")] });
     await wait();
-    assert.equal(bot.sent.length, 1);
+    assert.equal(bot.sent.length, 2);
+    assert.notEqual(bot.sent[1].content.text, bot.sent[0].content.text);
+    assert.match(bot.sent[1].content.text, /╭━━━━━━━━━━━/);
+    await bot.Prince.ev.emit("messages.upsert", { type: "notify", messages: [message("c-3", jid, "one more thing")] });
+    await wait();
+    assert.equal(bot.sent.length, 3);
+    assert.match(bot.sent[2].content.text, /👋/);
 });
 
 test("direct calls get one reply but group calls are ignored", async () => {

@@ -361,8 +361,9 @@ function resetAutoReplyState() {
 }
 
 // ---- auto reply "companion" (.setautoreplyfunc) ----
-// After the auto reply, a person who writes again gets up to 3 short, styled replies:
-// two friendly ones that keep them company, then a goodbye. Nothing more after that.
+// The primary AUTO_REPLY_MESSAGE is stage one. After that, a person who writes
+// again can get the remaining two short, styled replies: one friendly follow-up
+// and then a goodbye. Nothing more after that.
 const FUNC_MAX_REPLIES = 3;
 const COMPANION_BANNER_TOP = "╭━━━━━━━━━━━ ⋆｡°✩ 💜 ✩°｡⋆ ━━━━━━━━━━━╮";
 const COMPANION_BANNER_BOTTOM = "╰━━━━━━━━━━━ ⋆｡°✩ 💜 ✩°｡⋆ ━━━━━━━━━━━╯";
@@ -491,7 +492,8 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
             if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
             await Prince.sendMessage(jid, { text }, quoted ? { quoted, messageId: autoId } : { messageId: autoId });
             for (const k of keys) state.replied[k] = now;
-            for (const k of keys) state.func[k] = { n: 0, t: now };
+            // The call auto-reply is also stage one; companion follow-ups start at stage two.
+            for (const k of keys) state.func[k] = { n: 1, t: now };
             await autoReplyStore.markReplied(jid, now).catch(() => false);
             saveAutoReplyStateNow();
             return true;
@@ -569,9 +571,51 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                 const lastRep = lastOf(state.replied, keys);
                 const inCycle = lastRep > 0 && now - lastRep < cooldownMs();
 
-                // One auto-reply per configured cooldown. Companion follow-up replies were
-                // intentionally removed; use AUTO_REPLY_MESSAGE for the single saved reply.
                 if (inCycle) {
+                    // The primary AUTO_REPLY_MESSAGE was stage one. Optional companion
+                    // follow-ups begin at stage two and end at stage three.
+                    if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) continue;
+                    if (pending.has(jid) || revoked.has(m.key.id)) continue;
+                    if (lastOf(state.owner, keys) >= lastRep) continue;
+                    const progress = funcProgress(keys);
+                    if (progress.n >= FUNC_MAX_REPLIES) continue;
+                    pending.add(jid);
+                    const gapMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_GAP_SECONDS", "20"))) * 1000;
+                    const minMs = Math.max(0, Number(getSetting("AUTO_REPLY_FUNC_DELAY_SECONDS", "5"))) * 1000;
+                    const waitMs = Math.min(30000, Math.max(minMs, gapMs - (now - Math.max(lastRep, progress.t))));
+                    const followId = m.key.id;
+                    setTimeout(async () => {
+                        try {
+                            if (revoked.has(followId)) return;
+                            if (!on(getSetting("AUTO_REPLY", config.AUTO_REPLY || "false"))) return;
+                            if (!on(getSetting("AUTO_REPLY_FUNC", "false"))) return;
+                            const t = Date.now();
+                            const repNow = lastOf(state.replied, keys);
+                            if (!(repNow > 0 && t - repNow < cooldownMs())) return;
+                            if (lastOf(state.owner, keys) >= repNow) return;
+                            const pr = funcProgress(keys);
+                            if (pr.n >= FUNC_MAX_REPLIES) return;
+                            const stage = Math.max(2, pr.n + 1);
+                            const text = buildCompanionMessage(stage, {
+                                botName: getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX"),
+                                ownerName: getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY"),
+                                personName: m.pushName,
+                            });
+                            for (const k of keys) state.func[k] = { n: stage, t };
+                            saveAutoReplyStateNow();
+                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("composing", jid); } catch (_) {}
+                            const id = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
+                            autoSentIds.add(id);
+                            if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
+                            await Prince.sendMessage(jid, { text }, { quoted: m, messageId: id });
+                            try { if (typeof Prince.sendPresenceUpdate === "function") await Prince.sendPresenceUpdate("paused", jid); } catch (_) {}
+                            console.log(`[AUTOREPLY] Companion reply ${stage}/${FUNC_MAX_REPLIES} sent to ${jid}`);
+                        } catch (e) {
+                            console.error("Auto-reply companion error:", e.message);
+                        } finally {
+                            pending.delete(jid);
+                        }
+                    }, waitMs);
                     continue;
                 }
 
@@ -607,7 +651,8 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                         // Save only after a successful send, so a transient WhatsApp error
                         // does not silently consume this user's cooldown.
                         for (const k of keys) state.replied[k] = t;
-                        for (const k of keys) state.func[k] = { n: 0, t };
+                        // AUTO_REPLY_MESSAGE is stage one; companion follow-ups start at stage two.
+                        for (const k of keys) state.func[k] = { n: 1, t };
                         await autoReplyStore.markReplied(jid, t).catch(() => false);
                         saveAutoReplyStateNow();
                         const at = new Date(sentAt).toISOString().slice(11, 19);

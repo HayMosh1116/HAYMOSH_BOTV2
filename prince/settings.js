@@ -297,7 +297,7 @@ gmd(
     aliases: ["autoreplyfunc", "setautoreplycompanion"],
     react: "💜",
     category: "owner",
-    description: "Keep the legacy companion setting disabled; auto-reply sends one message only",
+    description: "Enable or disable the two follow-up replies after the primary auto-reply",
   },
   async (from, Prince, conText) => {
     const { q, reply, react, isSuperUser } = conText;
@@ -318,16 +318,17 @@ gmd(
       return reply(
         `*AUTO REPLY COMPANION*\n\nStatus: *${currentOn ? "ON" : "OFF"}*\n` +
         `Names: *${getSetting("AUTO_REPLY_BOT_NAME", "HAYWHY_APEX")}* and *${getSetting("AUTO_REPLY_OWNER_NAME", "DEV_HAYWHY")}*\n\n` +
-        `Companion follow-up replies are removed. Auto-reply sends one message only.\n\n` +
-        `Use *.setautoreplyfunc off* (kept for compatibility)\n` +
+        `The message from *.setautoreplymsg* is sent first, followed by up to two companion replies.\n\n` +
+        `Use *.setautoreplyfunc on* or *.setautoreplyfunc off*\n` +
         `Change the names with *.setautoreplynames BOT_NAME | OWNER_NAME*\n` +
         `_It only works while *.setautoreply* is ON._` +
         (preview ? `\n\n*Example of the first reply:*\n${preview}` : "")
       );
     }
     if (value === "true") {
-      setSetting("AUTO_REPLY_FUNC", "false");
-      return reply("ℹ️ Companion follow-up replies were removed. Use *.setautoreplymsg* to control the single auto-reply message.");
+      setSetting("AUTO_REPLY_FUNC", "true");
+      await react("✅");
+      return reply("✅ Companion follow-ups enabled. *.setautoreplymsg* sends the first reply, followed by up to two companion replies.");
     }
     if ((value === "false") === !currentOn) {
       return reply(`⚠️ Auto reply companion is already: *${currentOn ? "ON" : "OFF"}*`);
