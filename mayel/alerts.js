@@ -114,9 +114,13 @@ async function notifyDeveloperConnection(socket, configuredOwnerNumber, configur
 
 function connectionClosed(detail, socket, configuredOwnerNumber) {
   clearTimeout(offlineTimer);
-  void notify("Bot disconnected", detail, socket, configuredOwnerNumber);
+  // The socket passed by connection.update is already closing/closed. Sending
+  // an alert through it makes Baileys throw a secondary "reading id of
+  // undefined" error and hides the real disconnect reason. Email remains
+  // available; WhatsApp alerts resume after the replacement socket opens.
+  void notify("Bot disconnected", detail, null, configuredOwnerNumber);
   offlineTimer = setTimeout(() => {
-    void notify("Bot offline for 2 minutes", "The WhatsApp connection has remained offline for at least two minutes. " + detail, socket, configuredOwnerNumber);
+    void notify("Bot offline for 2 minutes", "The WhatsApp connection has remained offline for at least two minutes. " + detail, null, configuredOwnerNumber);
   }, 120000);
   offlineTimer.unref?.();
 }

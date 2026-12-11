@@ -2333,8 +2333,15 @@ async function startPrince() {
                     console.log("Restart required, restarting...");
                     scheduleReconnect(RECONNECT_DELAY);
                 } else if (reason === DisconnectReason.timedOut) {
-                    console.log("Connection timed out, reconnecting...");
-                    scheduleReconnect(RECONNECT_DELAY * 2);
+                    const qrExpired = /QR refs attempts ended|qr.*attempt/i.test(String(lastDisconnect?.error?.message || ""));
+                    if (qrExpired) {
+                        console.log("Pairing QR expired before it was scanned; starting a fresh QR pairing window...");
+                        addHeartbeatEvent("Pairing QR expired", "The QR code was not scanned in time. A fresh QR code will be generated.", "warning");
+                        scheduleReconnect(RECONNECT_DELAY);
+                    } else {
+                        console.log("Connection timed out, reconnecting...");
+                        scheduleReconnect(RECONNECT_DELAY * 2);
+                    }
                 } else {
                     console.log(
                         `Unknown disconnect reason: ${reason}, attempting reconnection...`,
