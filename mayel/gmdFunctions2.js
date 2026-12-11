@@ -383,11 +383,11 @@ function buildCompanionMessage(stage, { botName, ownerName, personName, variant 
     let lines;
     if (stage <= 1) {
         lines = v === 0 ? [
-            `${bot} ${f("is here to keep you company")} 👾`,
+            `${f("Hey")} ${who}${f("!")} ${bot} ${f("is here to keep you company")} 👾`,
             `${f("while")} ${owner} ${f("is busy coding.")} 💻`,
             `${f("Tell me what's on your mind and I'll pass it along.")} 💜`,
         ] : [
-            `${f("While waiting for")} ${owner}${f(",")} ${bot} ${f("can keep you company.")} 👾`,
+            `${f("While waiting for")} ${owner}${f(",")} ${bot} ${f("can keep you company,")} ${who}${f(".")} 👾`,
             `${f("Say hi or ask away, everything you send is saved for him.")} 💜`,
             `${f("He'll get back to you shortly.")} 💻`,
         ];
@@ -403,12 +403,25 @@ function buildCompanionMessage(stage, { botName, ownerName, personName, variant 
         ];
     } else {
         lines = [
-            `${f("Bye boss!")} 👋💜`,
+            `${f("Bye boss")} ${who}${f("!")} 👋💜`,
             `${owner} ${f("wouldn't like many chats here, so he can read your request.")} 💻`,
             `${f("Please wait for his reply, he'll get back to you shortly.")} 👾`,
         ];
     }
     return [COMPANION_BANNER_TOP, ...lines, COMPANION_BANNER_BOTTOM].join("\n");
+}
+
+// Calls the person by name in the owner's auto reply message.
+//   - "{name}" anywhere in the message is replaced with the person's WhatsApp name
+//     ("friend" when WhatsApp gave no name).
+//   - Without "{name}", and while callName is on, the message starts with a short greeting
+//     line that uses their name (skipped when the name is unknown).
+function personalizeAutoReply(message, personName, callName = true) {
+    const text = String(message || "");
+    const name = cleanDisplayName(personName, "", 20);
+    if (/\{name\}/i.test(text)) return text.replace(/\{name\}/gi, name || "friend");
+    if (!callName || !name) return text;
+    return `${toBoldItalic("Hello")} ${toBoldItalic(name)} 👋\n${text}`;
 }
 
 function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) {
@@ -568,7 +581,8 @@ function PrinceAutoReply(Prince, { getSetting, setSetting, config, getPrefix }) 
                         saveAutoReplyStateNow();
 
                         const custom = String(getSetting("AUTO_REPLY_MESSAGE", "") || "").trim();
-                        const text = custom || "Hello! I'm not available right now. I'll reply as soon as I can.";
+                        const baseText = custom || "I'm not available right now. I'll reply as soon as I can.";
+                        const text = personalizeAutoReply(baseText, m.pushName, !/^(false|off)$/i.test(String(getSetting("AUTO_REPLY_CALL_NAME", "true"))));
                         const autoId = "3EB0" + require("crypto").randomBytes(9).toString("hex").toUpperCase();
                         autoSentIds.add(autoId);
                         if (autoSentIds.size > 200) autoSentIds.delete(autoSentIds.values().next().value);
@@ -805,6 +819,6 @@ async function handlePlainReveal(Prince, ms) {
 
 module.exports = {
     logger, emojis, PrinceAutoReact, PrinceTechApi, PrinceApiKey, PrinceAntiLink,
-    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, buildCompanionMessage, toBoldItalic, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
+    PrinceStatusMention, PrinceAutoBio, PrinceChatBot, PrinceAutoReply, flushAutoReplyState, buildCompanionMessage, personalizeAutoReply, toBoldItalic, PrincePresence, PrinceAntiDelete, PrinceAntiEdit,
     PrinceAnticall, PrinceViewOnce, getViewOnceContent,
 };
