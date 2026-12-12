@@ -204,6 +204,20 @@ function unwrapMedia(message) {
     return type ? { type, media: m[type], message: m } : null;
 }
 
+// A newly configured owner number may not yet have an open Signal session.
+ // Fetch its session once and retry the notification without touching saved auth.
+async function sendOwnerMessage(Prince, jid, content) {
+    try {
+        return await sendOwnerMessage(Prince, jid, content);
+    } catch (error) {
+        if (!/no sessions?\\b|no open session/i.test(String(error?.message || error)) ||
+            typeof Prince.assertSessions !== "function") throw error;
+        console.warn("[OWNER-DM] No Signal session for owner; requesting session keys and retrying once.");
+        await Prince.assertSessions([jid], true);
+        return await sendOwnerMessage(Prince, jid, content);
+    }
+}
+
 async function resendMediaFresh(Prince, jid, original, caption) {
     const found = unwrapMedia(original?.message);
     if (!found) return false;
@@ -212,7 +226,7 @@ async function resendMediaFresh(Prince, jid, original, caption) {
         // can no longer be fetched from WhatsApp's servers).
         const cached = await mediaCache.getOrWait(original?.key?.id);
         if (cached) {
-            await Prince.sendMessage(jid, mediaCache.toSendContent(cached, caption));
+            await sendOwnerMessage(Prince, jid, mediaCache.toSendContent(cached, caption));
             return true;
         }
         if (!mediaCache.hasMediaKey(found.media)) return false;
@@ -233,7 +247,7 @@ async function resendMediaFresh(Prince, jid, original, caption) {
             case "stickerMessage": content = { sticker: buffer }; break;
             default: content = { document: buffer, mimetype: mimetype || "application/octet-stream", fileName: media.fileName || "file", caption: cap };
         }
-        await Prince.sendMessage(jid, content);
+        await sendOwnerMessage(Prince, jid, content);
         return true;
     } catch (e) {
         console.error("Anti-delete media resend failed:", e.message);
@@ -278,7 +292,7 @@ const PrinceAntiEdit = async (Prince, info) => {
         text += `🕘 *Before:*\n${oldBody ? `_${oldBody}_` : "_Not available (the bot had not seen the original)_"}\n\n`;
         text += `✅ *After:*\n${newBody ? `_${newBody}_` : "_(no text)_"}`;
 
-        await Prince.sendMessage(botOwnerJid, {
+        await sendOwnerMessage(Prince, botOwnerJid, {
             text,
             mentions,
             contextInfo: { mentionedJid: mentions, forwardingScore: 999, isForwarded: true },
@@ -736,20 +750,20 @@ const PrinceAntiDelete = async (Prince, deletedMsg, key, deleter, sender, botOwn
         if (!mediaType) {
             const fallbackType = (getContentType(deletedMsg.message) || 'message').replace('Message', '');
             text += body ? `_${body}_` : `_Sent a ${fallbackType}_`;
-            await Prince.sendMessage(botOwnerJid, { text, mentions, contextInfo });
+            await sendOwnerMessage(Prince, botOwnerJid, { text, mentions, contextInfo });
             return;
         }
 
         const label = `${viewOnce ? 'view-once ' : ''}${mediaType.replace('Message', '')}`;
         text += `_Sent a ${label}_`;
         if (body) text += `\n\n📝 *Caption:* _${body}_`;
-        await Prince.sendMessage(botOwnerJid, { text, mentions, contextInfo });
+        await sendOwnerMessage(Prince, botOwnerJid, { text, mentions, contextInfo });
 
         // Send the recovered media as a brand-new message. Forwarding the
         // original makes WhatsApp show "Waiting for this message".
         const sentFresh = await resendMediaFresh(Prince, botOwnerJid, deletedMsg);
         if (!sentFresh) {
-            await Prince.sendMessage(botOwnerJid, {
+            await sendOwnerMessage(Prince, botOwnerJid, {
                 text: `⚠️ The ${label} could not be recovered (it was deleted before it finished downloading or is too large).`,
             });
         }
