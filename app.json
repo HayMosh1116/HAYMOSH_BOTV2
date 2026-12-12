@@ -66,6 +66,10 @@
     "WA_AUTH_ID": {
       "description": "Stable unique identity for this bot's encrypted WhatsApp auth record; keep unchanged across redeploys",
       "required": false
+    },
+    "WA_AUTH_DIR": {
+      "description": "Optional mounted directory for local WhatsApp auth files; MongoDB persistence remains recommended on Heroku",
+      "required": false
     }
   }
 }
