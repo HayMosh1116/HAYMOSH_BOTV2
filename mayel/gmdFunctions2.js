@@ -210,7 +210,7 @@ async function sendOwnerMessage(Prince, jid, content) {
     try {
         return await Prince.sendMessage(jid, content);
     } catch (error) {
-        if (!/no sessions?\\b|no open session/i.test(String(error?.message || error)) ||
+        if (!/no sessions?\b|no open session/i.test(String(error?.message || error)) ||
             typeof Prince.assertSessions !== "function") throw error;
         console.warn("[OWNER-DM] No Signal session for owner; requesting session keys and retrying once.");
         await Prince.assertSessions([jid], true);
