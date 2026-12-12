@@ -170,7 +170,23 @@ async function sendWithSessionRepair(Prince, jids, send) {
         const targets = (jids || []).filter((j) => typeof j === "string" && /@(s\.whatsapp\.net|lid)$/.test(j));
         if (!/no sessions?\b|no open session/i.test(text) || !targets.length) throw error;
         console.log("[WA] No encryption session with that number yet; rebuilding it and trying once more.");
-        if (typeof Prince.assertSessions === "function") await Prince.assertSessions(targets, true);
+        if (typeof Prince.assertSessions === "function") {
+            let timer;
+            try {
+                await Promise.race([
+                    Prince.assertSessions(targets, true),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("Signal session repair timed out")), 2000);
+                        timer.unref?.();
+                    }),
+                ]);
+            } catch (repairError) {
+                console.warn(`[WA] Signal session repair skipped: ${repairError?.message || repairError}`);
+                throw error;
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        }
         return await send();
     }
 }
@@ -1020,7 +1036,10 @@ async function startPrince() {
                         groupName = (await Prince.groupMetadata(chatJid)).subject;
                     } catch (e) {}
                 }
-                await PrinceAntiDelete(
+                // Anti-delete is a notification side effect. Do not hold the main
+                // message dispatcher while WhatsApp rebuilds (or fails to rebuild)
+                // the owner's Signal session.
+                void PrinceAntiDelete(
                     Prince,
                     { ...deletedMsg, groupName },
                     { ...(carrierKey || {}), remoteJid: chatJid },
@@ -1029,7 +1048,7 @@ async function startPrince() {
                     botOwnerJid,
                     deleterPushName,
                     deletedMsg.originalPushName,
-                );
+                ).catch((error) => logger.warn(`Anti-delete background forwarding failed: ${error?.message || error}`));
                 Mayel.chats[found.chat] = Mayel.chats[found.chat].filter((m) => m.key.id !== deletedId);
             } catch (error) {
                 logger.error("Anti-delete system error:", error);
