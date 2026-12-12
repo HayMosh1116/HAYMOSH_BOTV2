@@ -212,6 +212,16 @@ function selectIncomingMessages(deduper, messages, type, reconnectWindow, now = 
     return [...reconnect, ...deduper.filterNotify(fresh, "notify", now)];
 }
 
+// Resolve the configured owner destination. Never substitute the bot account itself:
+ // anti-delete and anti-edit notifications are intended for the owner's private DM.
+function getConfiguredOwnerJid(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (raw.includes("@")) return jidNormalizedUser(raw);
+    const digits = raw.replace(/\D/g, "");
+    return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
 // Returns { originalId, newMessage } when a message is a WhatsApp "edit", otherwise null.
 function getEditInfo(message) {
     const direct = message?.protocolMessage;
@@ -898,8 +908,9 @@ async function startPrince() {
         }
 
         let Mayel = { chats: {} };
-        const botJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
-        const botOwnerJid = `${Prince.user?.id.split(":")[0]}@s.whatsapp.net`;
+        const botJid = jidNormalizedUser(Prince.user?.id || "");
+        const botOwnerJid = getConfiguredOwnerJid(ownerNumber);
+        if (!botOwnerJid) console.warn("[OWNER-DM] OWNER_NUMBER is not configured; anti-delete and anti-edit owner notifications are disabled until it is set.");
 
         // ---- anti-edit ----
         // When someone edits a message, send the owner the text before and after.
@@ -1163,13 +1174,16 @@ async function startPrince() {
                         });
                         continue;
                     }
+                    const editProtocol = u?.update?.message?.protocolMessage;
                     const edited =
                         u?.update?.message?.editedMessage?.message ||
-                        u?.update?.message?.protocolMessage?.editedMessage;
-                    if (!key?.id || !key.remoteJid || key.fromMe || !edited) continue;
+                        editProtocol?.editedMessage?.message ||
+                        editProtocol?.editedMessage;
+                    const originalId = editProtocol?.key?.id || key?.id;
+                    if (!originalId || !key?.remoteJid || key.fromMe || !edited) continue;
                     await processEdit({
                         chatJid: key.remoteJid,
-                        originalId: key.id,
+                        originalId,
                         newMessage: edited,
                         sender: key.senderPn || key.participantPn || key.participant || key.remoteJid,
                     });

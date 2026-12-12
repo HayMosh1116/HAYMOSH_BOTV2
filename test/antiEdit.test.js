@@ -42,6 +42,7 @@ test("sends a before/after anti-edit notification to the configured owner", asyn
         extractText: (message) => message?.conversation || message?.extendedTextMessage?.text || "",
         toMentionJid: (jid) => jid,
         mentionTag: (jid) => "@" + String(jid || "").split("@")[0],
+        sendOwnerMessage: async (Prince, jid, payload) => Prince.sendMessage(jid, payload),
     };
     vm.runInNewContext(implementation + "\nthis.PrinceAntiEdit = PrinceAntiEdit;", sandbox);
     const Prince = {
